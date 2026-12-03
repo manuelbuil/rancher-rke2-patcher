@@ -60,6 +60,29 @@ func selectTagsForCVEListing(tags []registry.Tag, currentTag string) ([]string, 
 	return ordered, previousTag
 }
 
+// newerTag returns whichever of a and b is the newer tag, treating an empty or unparsable
+// argument as absent (so the other one wins). This is what lets the automatic-target floor
+// fall back to baseline when there is no lastApplied yet, to lastApplied when the baseline is
+// stale relative to it, and to baseline again when the baseline has since moved ahead of a
+// lastApplied recorded on an older RKE2 version.
+func newerTag(a string, b string) string {
+	if a == "" {
+		return b
+	}
+	if b == "" {
+		return a
+	}
+	aTag, aOk := policy.ParseTag(a)
+	bTag, bOk := policy.ParseTag(b)
+	if !aOk || !bOk {
+		return b
+	}
+	if policy.CompareTags(aTag, bTag) > 0 {
+		return a
+	}
+	return b
+}
+
 // resolvePatchTargetTag finds the target tag to patch to after going through the different limitations checks (mainly, new minor)
 func resolvePatchTargetTag(componentName string, repository string, baseline string, lastApplied string) (string, error) {
 	return resolvePatchTargetTagForTarget(componentName, repository, baseline, lastApplied, "")
@@ -82,10 +105,7 @@ func resolvePatchTargetTagForTarget(componentName string, repository string, bas
 
 	var targetTag string
 	if requestedTarget == "" {
-		floor := lastApplied
-		if floor == "" {
-			floor = baseline
-		}
+		floor := newerTag(baseline, lastApplied)
 
 		floorIndex := -1
 		for index, tagName := range orderedTags {
