@@ -195,7 +195,26 @@ func runImagePatch(component components.Component, options imagePatchOptions) er
 	runningImage := runningImages[0].Image
 	currentImageName, currentImageTag := kube.SplitImage(runningImage)
 
-	targetTagName, err := resolvePatchTargetTagForTarget(component.Name, component.Repository, currentImageTag, options.TargetTag)
+	clusterVersion, err := clusterVersionResolver()
+	if err != nil {
+		return fmt.Errorf("failed to resolve cluster version: %w", err)
+	}
+
+	chartValues, err := kube.BundledChartValues(component.HelmChartConfigName)
+	if err != nil {
+		return fmt.Errorf("failed to read the bundled chart values: %w", err)
+	}
+	baseline, err := patcher.BundledImageTag(component.Name, component.HelmChartConfigName, chartValues, component.Repository)
+	if err != nil {
+		return fmt.Errorf("cannot patch %s safely: %w", component.Name, err)
+	}
+
+	lastApplied, err := lastAppliedTag(component.Name, clusterVersion)
+	if err != nil {
+		return err
+	}
+
+	targetTagName, err := resolvePatchTargetTagForTarget(component.Name, component.Repository, baseline, lastApplied, options.TargetTag)
 	if err != nil {
 		return err
 	}
@@ -265,7 +284,7 @@ func runImagePatch(component components.Component, options imagePatchOptions) er
 		}
 	}
 
-	stateWrite, err := generateStateWrite(component.Name, currentImageTag, targetTagName, generatedValuesContent)
+	stateWrite, err := generateStateWrite(component.Name, baseline, targetTagName, generatedValuesContent)
 	if err != nil {
 		return err
 	}

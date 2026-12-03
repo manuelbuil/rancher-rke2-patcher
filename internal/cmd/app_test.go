@@ -343,7 +343,7 @@ func TestResolvePatchTargetTag_AllowsHardenedUpgrade(t *testing.T) {
 	})
 	t.Setenv("RKE2_PATCHER_REGISTRY", server.URL)
 
-	targetTag, err := resolvePatchTargetTag("rke2-ingress-nginx", repository, "v1.14.5-hardened1")
+	targetTag, err := resolvePatchTargetTag("rke2-ingress-nginx", repository, "v1.14.5-hardened1", "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -361,7 +361,7 @@ func TestResolvePatchTargetTag_AllowsPrimeUpgrade(t *testing.T) {
 	})
 	t.Setenv("RKE2_PATCHER_REGISTRY", server.URL)
 
-	targetTag, err := resolvePatchTargetTag("rke2-ingress-nginx", repository, "v1.14.5-prime3")
+	targetTag, err := resolvePatchTargetTag("rke2-ingress-nginx", repository, "v1.14.5-prime3", "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -379,7 +379,7 @@ func TestResolvePatchTargetTag_RejectsNewerMinorUpgrade(t *testing.T) {
 	})
 	t.Setenv("RKE2_PATCHER_REGISTRY", server.URL)
 
-	_, err := resolvePatchTargetTag("rke2-traefik", repository, "v1.14.1-build20260206")
+	_, err := resolvePatchTargetTag("rke2-traefik", repository, "v1.14.1-build20260206", "")
 	if err == nil {
 		t.Fatalf("expected error, got nil")
 	}
@@ -397,7 +397,7 @@ func TestResolvePatchTargetTag_AllowsSameMinorUpgrade(t *testing.T) {
 	})
 	t.Setenv("RKE2_PATCHER_REGISTRY", server.URL)
 
-	targetTag, err := resolvePatchTargetTag("rke2-traefik", repository, "v1.14.1-build20260206")
+	targetTag, err := resolvePatchTargetTag("rke2-traefik", repository, "v1.14.1-build20260206", "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -416,7 +416,7 @@ func TestResolvePatchTargetTagForTargetSelectsRequestedTag(t *testing.T) {
 	})
 	t.Setenv("RKE2_PATCHER_REGISTRY", server.URL)
 
-	targetTag, err := resolvePatchTargetTagForTarget("rke2-traefik", repository, "v1.14.1-build20260206", "v1.14.3-build20260208")
+	targetTag, err := resolvePatchTargetTagForTarget("rke2-traefik", repository, "v1.14.1-build20260206", "", "v1.14.3-build20260208")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -441,13 +441,13 @@ func TestResolvePatchTargetTagForTargetRejectsUnsafeTargets(t *testing.T) {
 		errorMatch string
 	}{
 		{name: "unavailable", target: "v1.14.4-build20260209", errorMatch: "not found in latest observed tags"},
-		{name: "older", target: "v1.13.9-build20260205", errorMatch: "is older than current tag"},
+		{name: "older", target: "v1.13.9-build20260205", errorMatch: "is not newer than the bundled tag"},
 		{name: "newer minor", target: "v1.15.0-build20260208", errorMatch: "moving to a newer minor release is not supported"},
 	}
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			_, err := resolvePatchTargetTagForTarget("rke2-traefik", repository, "v1.14.1-build20260206", testCase.target)
+			_, err := resolvePatchTargetTagForTarget("rke2-traefik", repository, "v1.14.1-build20260206", "", testCase.target)
 			if err == nil || !strings.Contains(err.Error(), testCase.errorMatch) {
 				t.Fatalf("expected error containing %q, got %v", testCase.errorMatch, err)
 			}
@@ -470,7 +470,7 @@ func TestResolvePatchTargetTagForTargetRejectsLowerReleaseLineWithNewerBuild(t *
 			server := newTagsServer(t, repository, []string{current, testCase.target})
 			t.Setenv("RKE2_PATCHER_REGISTRY", server.URL)
 
-			got, err := resolvePatchTargetTagForTarget("rke2-traefik", repository, current, testCase.target)
+			got, err := resolvePatchTargetTagForTarget("rke2-traefik", repository, current, "", testCase.target)
 			if got != "" || err == nil || !strings.Contains(err.Error(), testCase.errorMatch) {
 				t.Fatalf("expected release-line rejection, got tag=%q error=%v", got, err)
 			}
@@ -487,7 +487,7 @@ func TestResolvePatchTargetTag_AllowsIngressNginxMinorUpgrade(t *testing.T) {
 	})
 	t.Setenv("RKE2_PATCHER_REGISTRY", server.URL)
 
-	targetTag, err := resolvePatchTargetTag("rke2-ingress-nginx", repository, "v1.14.5-prime3")
+	targetTag, err := resolvePatchTargetTag("rke2-ingress-nginx", repository, "v1.14.5-prime3", "")
 	if err != nil {
 		t.Fatalf("automatic target selection refused newer minor: %v", err)
 	}
@@ -495,7 +495,7 @@ func TestResolvePatchTargetTag_AllowsIngressNginxMinorUpgrade(t *testing.T) {
 		t.Fatalf("unexpected automatic target tag: %q", targetTag)
 	}
 
-	targetTag, err = resolvePatchTargetTagForTarget("rke2-ingress-nginx", repository, "v1.14.5-prime3", "v1.15.1-prime5")
+	targetTag, err = resolvePatchTargetTagForTarget("rke2-ingress-nginx", repository, "v1.14.5-prime3", "", "v1.15.1-prime5")
 	if err != nil {
 		t.Fatalf("explicit newer minor target was refused: %v", err)
 	}
@@ -503,8 +503,8 @@ func TestResolvePatchTargetTag_AllowsIngressNginxMinorUpgrade(t *testing.T) {
 		t.Fatalf("unexpected explicit target tag: %q", targetTag)
 	}
 
-	if _, err := resolvePatchTargetTagForTarget("rke2-ingress-nginx", repository, "v1.14.5-prime3", "v1.13.9-prime9"); err == nil ||
-		!strings.Contains(err.Error(), "older than current tag") {
+	if _, err := resolvePatchTargetTagForTarget("rke2-ingress-nginx", repository, "v1.14.5-prime3", "", "v1.13.9-prime9"); err == nil ||
+		!strings.Contains(err.Error(), "is not newer than the bundled tag") {
 		t.Fatalf("expected older minor target to be rejected, got %v", err)
 	}
 }
@@ -516,14 +516,91 @@ func TestResolvePatchTargetTag_RejectsIngressNginxLowerMinorWithNewerBuild(t *te
 	server := newTagsServer(t, repository, []string{current, lowerMinor})
 	t.Setenv("RKE2_PATCHER_REGISTRY", server.URL)
 
-	if got, err := resolvePatchTargetTag("rke2-ingress-nginx", repository, current); err == nil ||
+	if got, err := resolvePatchTargetTag("rke2-ingress-nginx", repository, current, ""); err == nil ||
 		!strings.Contains(err.Error(), "same major/minor release line") {
 		t.Fatalf("expected automatic lower-minor target to be rejected, got tag=%q error=%v", got, err)
 	}
 
-	if got, err := resolvePatchTargetTagForTarget("rke2-ingress-nginx", repository, current, lowerMinor); err == nil ||
+	if got, err := resolvePatchTargetTagForTarget("rke2-ingress-nginx", repository, current, "", lowerMinor); err == nil ||
 		!strings.Contains(err.Error(), "same major/minor release line") {
 		t.Fatalf("expected explicit lower-minor target to be rejected, got tag=%q error=%v", got, err)
+	}
+}
+
+// Right after an RKE2 upgrade, the running pod can briefly still show the old tag while the
+// HelmChart's baseline has already moved. These tests pin that the resolver reasons only from
+// declared state (baseline and lastApplied), never from a "current running tag" input.
+
+func TestResolvePatchTargetTag_NoLastApplied_FloorsOnBaseline(t *testing.T) {
+	repository := "rancher/hardened-coredns"
+	server := newTagsServer(t, repository, []string{
+		"v1.11.1-build20260101",
+		"v1.11.2-build20260201",
+		"v1.11.3-build20260215",
+	})
+	t.Setenv("RKE2_PATCHER_REGISTRY", server.URL)
+
+	// No prior CLI patch recorded (lastApplied == ""): the next tag is picked above baseline,
+	// regardless of whatever a pod might still be running.
+	targetTag, err := resolvePatchTargetTag("rke2-coredns", repository, "v1.11.1-build20260101", "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if targetTag != "v1.11.2-build20260201" {
+		t.Fatalf("unexpected target tag: %q", targetTag)
+	}
+}
+
+func TestResolvePatchTargetTag_LastAppliedTakesPrecedenceOverBaselineAsFloor(t *testing.T) {
+	repository := "rancher/hardened-coredns"
+	server := newTagsServer(t, repository, []string{
+		"v1.11.1-build20260101",
+		"v1.11.2-build20260201",
+		"v1.11.3-build20260215",
+		"v1.11.4-build20260301",
+	})
+	t.Setenv("RKE2_PATCHER_REGISTRY", server.URL)
+
+	// baseline is stale (e.g. read before an RKE2 downgrade/mismatch); a prior CLI patch
+	// already moved the component further ahead. The floor must be lastApplied, not baseline.
+	targetTag, err := resolvePatchTargetTag("rke2-coredns", repository, "v1.11.1-build20260101", "v1.11.3-build20260215")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if targetTag != "v1.11.4-build20260301" {
+		t.Fatalf("expected the next tag above lastApplied, got %q", targetTag)
+	}
+}
+
+func TestResolvePatchTargetTagForTarget_RefusesGoingBelowLastApplied(t *testing.T) {
+	repository := "rancher/hardened-coredns"
+	server := newTagsServer(t, repository, []string{
+		"v1.11.1-build20260101",
+		"v1.11.2-build20260201",
+		"v1.11.3-build20260215",
+	})
+	t.Setenv("RKE2_PATCHER_REGISTRY", server.URL)
+
+	// v1.11.2 is newer than baseline (v1.11.1) but older than what was already applied
+	// (v1.11.3): the rollback floor must catch this even though it would pass a
+	// baseline-only check.
+	_, err := resolvePatchTargetTagForTarget("rke2-coredns", repository, "v1.11.1-build20260101", "v1.11.3-build20260215", "v1.11.2-build20260201")
+	if err == nil || !strings.Contains(err.Error(), "is older than current tag") {
+		t.Fatalf("expected rollback-floor rejection, got %v", err)
+	}
+}
+
+func TestResolvePatchTargetTagForTarget_AlreadyAppliedIsRefused(t *testing.T) {
+	repository := "rancher/hardened-coredns"
+	server := newTagsServer(t, repository, []string{
+		"v1.11.1-build20260101",
+		"v1.11.3-build20260215",
+	})
+	t.Setenv("RKE2_PATCHER_REGISTRY", server.URL)
+
+	_, err := resolvePatchTargetTagForTarget("rke2-coredns", repository, "v1.11.1-build20260101", "v1.11.3-build20260215", "v1.11.3-build20260215")
+	if err == nil || !strings.Contains(err.Error(), "already applied") {
+		t.Fatalf("expected already-applied refusal, got %v", err)
 	}
 }
 
@@ -659,5 +736,50 @@ func TestEvaluatePatchEligibility_RequiresReconcileAfterRKE2Upgrade(t *testing.T
 
 	if !strings.Contains(err.Error(), "reconcile") {
 		t.Fatalf("expected reconcile guidance after cluster version change, got %v", err)
+	}
+}
+
+func TestLastAppliedTag_EmptyWhenNoEntryRecorded(t *testing.T) {
+	useInMemoryPatchStateBackend(t)
+
+	tag, err := lastAppliedTag("rke2-traefik", "v1.35.2+rke2r1")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if tag != "" {
+		t.Fatalf("expected no last-applied tag, got %q", tag)
+	}
+}
+
+func TestLastAppliedTag_ReturnsPatchedToTagForCurrentClusterVersion(t *testing.T) {
+	useInMemoryPatchStateBackend(t)
+
+	originalClusterVersionResolver := clusterVersionResolver
+	clusterVersionResolver = func() (string, error) { return "v1.35.2+rke2r1", nil }
+	t.Cleanup(func() { clusterVersionResolver = originalClusterVersionResolver })
+
+	decision, err := generateStateWrite("rke2-traefik", "v3.6.7-build20260301", "v3.6.8-build20260302", "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := persistPatchDecision(decision); err != nil {
+		t.Fatalf("unexpected persistence error: %v", err)
+	}
+
+	tag, err := lastAppliedTag("rke2-traefik", "v1.35.2+rke2r1")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if tag != "v3.6.8-build20260302" {
+		t.Fatalf("unexpected last-applied tag: %q", tag)
+	}
+
+	// A different cluster version has no entry of its own.
+	tag, err = lastAppliedTag("rke2-traefik", "v1.36.0+rke2r1")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if tag != "" {
+		t.Fatalf("expected no last-applied tag for a different cluster version, got %q", tag)
 	}
 }
