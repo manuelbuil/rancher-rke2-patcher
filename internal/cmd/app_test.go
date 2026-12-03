@@ -460,8 +460,10 @@ func TestResolvePatchTargetTagForTargetRejectsLowerReleaseLineWithNewerBuild(t *
 		target     string
 		errorMatch string
 	}{
-		{target: "v1.13.9-build20260511", errorMatch: "same major/minor release line"},
-		{target: "v0.14.9-build20260511", errorMatch: "different major release"},
+		// A newer build date never outweighs a lower release line: both cases are now caught
+		// by the "not newer than the bundled tag" check itself, before any major/minor check runs.
+		{target: "v1.13.9-build20260511", errorMatch: "is not newer than the bundled tag"},
+		{target: "v0.14.9-build20260511", errorMatch: "is not newer than the bundled tag"},
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.target, func(t *testing.T) {
@@ -516,13 +518,16 @@ func TestResolvePatchTargetTag_RejectsIngressNginxLowerMinorWithNewerBuild(t *te
 	server := newTagsServer(t, repository, []string{current, lowerMinor})
 	t.Setenv("RKE2_PATCHER_REGISTRY", server.URL)
 
+	// With no newer release line available, automatic selection finds nothing to move to.
 	if got, err := resolvePatchTargetTag("rke2-ingress-nginx", repository, current, ""); err == nil ||
-		!strings.Contains(err.Error(), "same major/minor release line") {
+		!strings.Contains(err.Error(), "already the latest") {
 		t.Fatalf("expected automatic lower-minor target to be rejected, got tag=%q error=%v", got, err)
 	}
 
+	// An explicit lower-minor target is now caught by the "not newer than baseline" check itself,
+	// regardless of its newer build date.
 	if got, err := resolvePatchTargetTagForTarget("rke2-ingress-nginx", repository, current, "", lowerMinor); err == nil ||
-		!strings.Contains(err.Error(), "same major/minor release line") {
+		!strings.Contains(err.Error(), "is not newer than the bundled tag") {
 		t.Fatalf("expected explicit lower-minor target to be rejected, got tag=%q error=%v", got, err)
 	}
 }
