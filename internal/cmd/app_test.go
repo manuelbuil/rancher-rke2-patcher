@@ -536,6 +536,27 @@ func TestResolvePatchTargetTag_RejectsIngressNginxLowerMinorWithNewerBuild(t *te
 // HelmChart's baseline has already moved. These tests pin that the resolver reasons only from
 // declared state (baseline and lastApplied), never from a "current running tag" input.
 
+func TestResolveCurrentImageForPatch_FallsBackWhenNoRunningPods(t *testing.T) {
+	runningImage, currentImageName, currentImageTag := resolveCurrentImageForPatch(nil, errors.New("no running image found"), "rancher/hardened-coredns")
+	if currentImageName != "rancher/hardened-coredns" {
+		t.Fatalf("expected fallback to the component's own repository, got %q", currentImageName)
+	}
+	if runningImage == "" || currentImageTag == "" {
+		t.Fatalf("expected non-empty placeholders for display, got runningImage=%q currentImageTag=%q", runningImage, currentImageTag)
+	}
+}
+
+func TestResolveCurrentImageForPatch_UsesRunningPodWhenAvailable(t *testing.T) {
+	runningImages := []kube.PodImageSummary{{Image: "rancher/hardened-coredns:v1.11.2-build20260201", Count: 3}}
+	runningImage, currentImageName, currentImageTag := resolveCurrentImageForPatch(runningImages, nil, "rancher/hardened-coredns")
+	if runningImage != "rancher/hardened-coredns:v1.11.2-build20260201" {
+		t.Fatalf("unexpected runningImage: %q", runningImage)
+	}
+	if currentImageName != "rancher/hardened-coredns" || currentImageTag != "v1.11.2-build20260201" {
+		t.Fatalf("unexpected split: name=%q tag=%q", currentImageName, currentImageTag)
+	}
+}
+
 func TestResolvePatchTargetTag_NoLastApplied_FloorsOnBaseline(t *testing.T) {
 	repository := "rancher/hardened-coredns"
 	server := newTagsServer(t, repository, []string{
@@ -574,6 +595,27 @@ func TestResolvePatchTargetTag_LastAppliedTakesPrecedenceOverBaselineAsFloor(t *
 	}
 	if targetTag != "v1.11.4-build20260301" {
 		t.Fatalf("expected the next tag above lastApplied, got %q", targetTag)
+	}
+}
+
+func TestResolvePatchTargetTag_FloorsOnBaselineWhenItHasMovedPastLastApplied(t *testing.T) {
+	repository := "rancher/hardened-coredns"
+	server := newTagsServer(t, repository, []string{
+		"v1.11.2-build20260201",
+		"v1.11.3-build20260215",
+		"v1.11.4-build20260301",
+	})
+	t.Setenv("RKE2_PATCHER_REGISTRY", server.URL)
+
+	// An RKE2 upgrade moved the baseline ahead of what the CLI last recorded applying on an
+	// older RKE2 version. The floor must be baseline, not the stale lastApplied, or automatic
+	// selection picks a target that ValidateAgainstBaseline then rejects as not newer.
+	targetTag, err := resolvePatchTargetTag("rke2-coredns", repository, "v1.11.3-build20260215", "v1.11.2-build20260201")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if targetTag != "v1.11.4-build20260301" {
+		t.Fatalf("expected the next tag above baseline, got %q", targetTag)
 	}
 }
 

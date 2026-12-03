@@ -180,6 +180,22 @@ func runImageListWithCVEs(component components.Component, runningImages []kube.P
 	return nil
 }
 
+// resolveCurrentImageForPatch reads what's currently running, for display and to preserve a
+// registry-mirror prefix when writing the patch. It is deliberately non-fatal: whether a pod
+// has caught up with a previous patch has no bearing on whether a new patch can be computed
+// from declared state (baseline/lastApplied) - e.g. right after an RKE2 upgrade, before any
+// pod has restarted with the new image, there may be no running pods to read at all. A missing
+// or errored pod read only degrades the informational output, falling back to the component's
+// own canonical repository.
+func resolveCurrentImageForPatch(runningImages []kube.PodImageSummary, runningImagesErr error, componentRepository string) (runningImage string, currentImageName string, currentImageTag string) {
+	if runningImagesErr != nil || len(runningImages) == 0 {
+		return "unknown (no running pods found)", componentRepository, "unknown"
+	}
+	runningImage = runningImages[0].Image
+	currentImageName, currentImageTag = kube.SplitImage(runningImage)
+	return runningImage, currentImageName, currentImageTag
+}
+
 // runImagePatch attempts to patch the running image of the component to a new tag by writing a HelmChartConfig manifest
 // with the new image, handling potential conflicts with existing HelmChartConfigs and respecting patch limits
 func runImagePatch(component components.Component, options imagePatchOptions) error {
@@ -187,13 +203,8 @@ func runImagePatch(component components.Component, options imagePatchOptions) er
 		return err
 	}
 
-	runningImages, err := kube.ListRunningImages(component.Workload, component.Repository)
-	if err != nil {
-		return fmt.Errorf("running image unavailable: %w", err)
-	}
-
-	runningImage := runningImages[0].Image
-	currentImageName, currentImageTag := kube.SplitImage(runningImage)
+	runningImages, runningImagesErr := kube.ListRunningImages(component.Workload, component.Repository)
+	runningImage, currentImageName, currentImageTag := resolveCurrentImageForPatch(runningImages, runningImagesErr, component.Repository)
 
 	clusterVersion, err := clusterVersionResolver()
 	if err != nil {
