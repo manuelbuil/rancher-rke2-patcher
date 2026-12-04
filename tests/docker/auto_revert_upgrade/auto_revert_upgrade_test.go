@@ -191,15 +191,6 @@ var _ = Describe("ImagePatch upgradePolicy AutoRevert across an RKE2 upgrade", O
 			Expect(tc.ApplyImagePatch("rke2-coredns", patchedCoreDNSTag, v1alpha1.UpgradePolicyAutoRevert)).To(Succeed())
 			Expect(tc.ApplyImagePatch("rke2-canal-flannel", patchedFlannelTag, v1alpha1.UpgradePolicyAutoRevert)).To(Succeed())
 
-			// The previous step's rollout (to the newly bundled image) may still be settling -
-			// e.g. coredns's new pod still finishing its readiness probe - which can otherwise
-			// make a running-image read transiently fail and Ready dip to the soft Reconciling
-			// reason. Give it up to 20s to stabilize before asserting it holds steady below.
-			Eventually(func(g Gomega) {
-				expectCondition(g, "rke2-coredns", v1alpha1.ConditionReady, metav1.ConditionFalse, "RevertedAfterUpgrade")
-				expectCondition(g, "rke2-canal-flannel", v1alpha1.ConditionReady, metav1.ConditionFalse, "RevertedAfterUpgrade")
-			}, "20s", pollInterval).Should(Succeed())
-
 			Consistently(func(g Gomega) {
 				expectCondition(g, "rke2-coredns", v1alpha1.ConditionReady, metav1.ConditionFalse, "RevertedAfterUpgrade")
 				expectCondition(g, "rke2-canal-flannel", v1alpha1.ConditionReady, metav1.ConditionFalse, "RevertedAfterUpgrade")
