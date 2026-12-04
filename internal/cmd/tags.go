@@ -74,7 +74,10 @@ func newerTag(a string, b string) string {
 	}
 	aTag, aOk := policy.ParseTag(a)
 	bTag, bOk := policy.ParseTag(b)
-	if !aOk || !bOk {
+	if !bOk {
+		return a
+	}
+	if !aOk {
 		return b
 	}
 	if policy.CompareTags(aTag, bTag) > 0 {

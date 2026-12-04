@@ -215,7 +215,7 @@ func runImagePatch(component components.Component, options imagePatchOptions) er
 	if err != nil {
 		return fmt.Errorf("failed to read the bundled chart values: %w", err)
 	}
-	baseline, err := patcher.BundledImageTag(component.Name, component.HelmChartConfigName, chartValues, component.Repository)
+	baseline, err := patcher.BundledImageTag(component, chartValues)
 	if err != nil {
 		return fmt.Errorf("cannot patch %s safely: %w", component.Name, err)
 	}
@@ -246,6 +246,17 @@ func runImagePatch(component components.Component, options imagePatchOptions) er
 	conflict, err := kube.GetHelmChartConfigByIdentity(targetName, targetNamespace)
 	if err != nil {
 		return err
+	}
+
+	// Without a running pod to read, currentImageName fell back to the component's plain
+	// canonical repository. If a previous patch already set a different (e.g. mirrored)
+	// repository, keep it instead of silently overwriting it with the canonical one.
+	if (runningImagesErr != nil || len(runningImages) == 0) && conflict != nil {
+		if preserved, found, err := patcher.AppliedImageRepository(conflict.Content, component); err == nil && found && preserved != currentImageName {
+			currentImageName = preserved
+			generatedContent, generatedValuesContent = patcher.BuildHelmChartConfig(component, currentImageName, targetTagName)
+			contentToWrite = generatedContent
+		}
 	}
 
 	if conflict != nil {
