@@ -49,19 +49,15 @@ const (
 )
 
 // trivyVEXDownloadScript builds the shell script lines that download and decompress the VEX
-// report inside the scan Job pod. It is computed fresh per call, like this file's other
-// configurable values (namespace, scanner image, job timeout), rather than once at package init.
-func trivyVEXDownloadScript() ([]string, error) {
-	reportURL, err := vex.Source()
-	if err != nil {
-		return nil, err
-	}
-
+// report inside the scan Job pod. The report URL is deliberately not embedded as shell source
+// here: it is operator-controlled (RKE2_PATCHER_VEX_URL) and only validated as a well-formed
+// URL, not as shell-safe text, so it is passed in via the VEX_URL container env var instead,
+// which the shell never re-parses.
+func trivyVEXDownloadScript() []string {
 	return []string{
 		"VEX_FILE=\"/tmp/rancher.openvex.json\"",
 		"VEX_ARCHIVE=\"${VEX_FILE}.gz\"",
 		"VEX_TEMP=\"${VEX_FILE}.tmp\"",
-		fmt.Sprintf("VEX_URL=\"%s\"", reportURL),
 		"download_vex() {",
 		"  if command -v curl >/dev/null 2>&1; then",
 		"    curl -fsSL \"${VEX_URL}\" -o \"${VEX_ARCHIVE}\"",
@@ -89,7 +85,7 @@ func trivyVEXDownloadScript() ([]string, error) {
 		"  sleep \"${attempt}\"",
 		"  attempt=$((attempt + 1))",
 		"done",
-	}, nil
+	}
 }
 
 // ScanImageWithTrivyJob creates a Kubernetes Job to scan the given image with Trivy inside the cluster and waits for the job to complete, returning the logs of the job which contain the scan results.
@@ -241,10 +237,12 @@ func createScanJob(clientset kubernetes.Interface, namespace string, jobName str
 		return fmt.Errorf("no target images provided")
 	}
 
-	scriptLines, err := trivyVEXDownloadScript()
+	reportURL, err := vex.Source()
 	if err != nil {
 		return err
 	}
+
+	scriptLines := trivyVEXDownloadScript()
 	containerArgs := []string{"-c"}
 
 	if len(targetImages) == 1 {
@@ -293,6 +291,9 @@ func createScanJob(clientset kubernetes.Interface, namespace string, jobName str
 							ImagePullPolicy: corev1.PullIfNotPresent,
 							Command:         []string{"sh"},
 							Args:            containerArgs,
+							Env: []corev1.EnvVar{
+								{Name: "VEX_URL", Value: reportURL},
+							},
 						},
 					},
 				},
