@@ -45,7 +45,10 @@ func TestTrivyVEXDownloadScript(t *testing.T) {
 			}
 
 			dest := filepath.Join(dir, "rancher.openvex.json")
-			lines := append([]string(nil), trivyVEXDownloadScriptLines...)
+			lines, err := trivyVEXDownloadScript()
+			if err != nil {
+				t.Fatal(err)
+			}
 			lines[0] = "VEX_FILE=" + "'" + dest + "'"
 			cmd := exec.Command("sh", "-c", strings.Join(lines, "\n"))
 			cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "VEX_TEST_ARCHIVE="+archive)

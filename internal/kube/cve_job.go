@@ -48,38 +48,48 @@ const (
 	clusterVEXFilePath   = "/tmp/rancher.openvex.json"
 )
 
-var trivyVEXDownloadScriptLines = []string{
-	"VEX_FILE=\"/tmp/rancher.openvex.json\"",
-	"VEX_ARCHIVE=\"${VEX_FILE}.gz\"",
-	"VEX_TEMP=\"${VEX_FILE}.tmp\"",
-	fmt.Sprintf("VEX_URL=\"%s\"", vex.ReportURL),
-	"download_vex() {",
-	"  if command -v curl >/dev/null 2>&1; then",
-	"    curl -fsSL \"${VEX_URL}\" -o \"${VEX_ARCHIVE}\"",
-	"    return $?",
-	"  fi",
-	"  if command -v wget >/dev/null 2>&1; then",
-	"    wget -qO \"${VEX_ARCHIVE}\" \"${VEX_URL}\"",
-	"    return $?",
-	"  fi",
-	"  echo \"neither curl nor wget found to download rancher.openvex.json.gz\" >&2",
-	"  return 1",
-	"}",
-	"attempt=1",
-	"max_attempts=5",
-	"while [ \"${attempt}\" -le \"${max_attempts}\" ]; do",
-	"  if download_vex && gzip -dc \"${VEX_ARCHIVE}\" > \"${VEX_TEMP}\" && mv \"${VEX_TEMP}\" \"${VEX_FILE}\"; then",
-	"    rm -f \"${VEX_ARCHIVE}\"",
-	"    break",
-	"  fi",
-	"  rm -f \"${VEX_ARCHIVE}\" \"${VEX_TEMP}\"",
-	"  if [ \"${attempt}\" -eq \"${max_attempts}\" ]; then",
-	"    echo \"failed to download or decompress rancher.openvex.json.gz after ${max_attempts} attempts\" >&2",
-	"    exit 1",
-	"  fi",
-	"  sleep \"${attempt}\"",
-	"  attempt=$((attempt + 1))",
-	"done",
+// trivyVEXDownloadScript builds the shell script lines that download and decompress the VEX
+// report inside the scan Job pod. It is computed fresh per call, like this file's other
+// configurable values (namespace, scanner image, job timeout), rather than once at package init.
+func trivyVEXDownloadScript() ([]string, error) {
+	reportURL, err := vex.Source()
+	if err != nil {
+		return nil, err
+	}
+
+	return []string{
+		"VEX_FILE=\"/tmp/rancher.openvex.json\"",
+		"VEX_ARCHIVE=\"${VEX_FILE}.gz\"",
+		"VEX_TEMP=\"${VEX_FILE}.tmp\"",
+		fmt.Sprintf("VEX_URL=\"%s\"", reportURL),
+		"download_vex() {",
+		"  if command -v curl >/dev/null 2>&1; then",
+		"    curl -fsSL \"${VEX_URL}\" -o \"${VEX_ARCHIVE}\"",
+		"    return $?",
+		"  fi",
+		"  if command -v wget >/dev/null 2>&1; then",
+		"    wget -qO \"${VEX_ARCHIVE}\" \"${VEX_URL}\"",
+		"    return $?",
+		"  fi",
+		"  echo \"neither curl nor wget found to download rancher.openvex.json.gz\" >&2",
+		"  return 1",
+		"}",
+		"attempt=1",
+		"max_attempts=5",
+		"while [ \"${attempt}\" -le \"${max_attempts}\" ]; do",
+		"  if download_vex && gzip -dc \"${VEX_ARCHIVE}\" > \"${VEX_TEMP}\" && mv \"${VEX_TEMP}\" \"${VEX_FILE}\"; then",
+		"    rm -f \"${VEX_ARCHIVE}\"",
+		"    break",
+		"  fi",
+		"  rm -f \"${VEX_ARCHIVE}\" \"${VEX_TEMP}\"",
+		"  if [ \"${attempt}\" -eq \"${max_attempts}\" ]; then",
+		"    echo \"failed to download or decompress rancher.openvex.json.gz after ${max_attempts} attempts\" >&2",
+		"    exit 1",
+		"  fi",
+		"  sleep \"${attempt}\"",
+		"  attempt=$((attempt + 1))",
+		"done",
+	}, nil
 }
 
 // ScanImageWithTrivyJob creates a Kubernetes Job to scan the given image with Trivy inside the cluster and waits for the job to complete, returning the logs of the job which contain the scan results.
@@ -231,7 +241,10 @@ func createScanJob(clientset kubernetes.Interface, namespace string, jobName str
 		return fmt.Errorf("no target images provided")
 	}
 
-	scriptLines := append([]string{}, trivyVEXDownloadScriptLines...)
+	scriptLines, err := trivyVEXDownloadScript()
+	if err != nil {
+		return err
+	}
 	containerArgs := []string{"-c"}
 
 	if len(targetImages) == 1 {
