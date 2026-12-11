@@ -63,6 +63,14 @@ func (r *CveScanReconciler) now() time.Time {
 	return time.Now()
 }
 
+// parseScheduleUTC parses a cron expression, always evaluating it in UTC - cron.ParseStandard
+// otherwise defaults to the process's local timezone, which would make "0 0 * * *" fire at
+// different wall-clock times depending on the controller pod's TZ, contradicting the UTC
+// evaluation documented on CveScanPolicySpec.Schedule.
+func parseScheduleUTC(spec string) (cron.Schedule, error) {
+	return cron.ParseStandard("CRON_TZ=UTC " + spec)
+}
+
 func (r *CveScanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	// The CRD's XValidation rule should make this unreachable
 	if req.Name != v1alpha1.CveScanPolicyName {
@@ -78,7 +86,7 @@ func (r *CveScanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{RequeueAfter: steadyRequeue}, nil
 	}
 
-	schedule, err := cron.ParseStandard(policy.Spec.Schedule)
+	schedule, err := parseScheduleUTC(policy.Spec.Schedule)
 	if err != nil {
 		r.event(&policy, corev1.EventTypeWarning, "InvalidSchedule", "Schedule", "failed to parse schedule %q: %v", policy.Spec.Schedule, err)
 		return ctrl.Result{RequeueAfter: steadyRequeue}, nil
@@ -104,14 +112,24 @@ func (r *CveScanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{RequeueAfter: requeue}, nil
 	}
 
-	if err := r.scanComponent(ctx, dueComponent); err != nil {
+	retrySoon, err := r.scanComponent(ctx, dueComponent)
+	if err != nil {
 		return ctrl.Result{}, err
+	}
+	if retrySoon {
+		// A transient failure (a flaky read, a scan that errored) must not consume this
+		// component's scheduled slot - LastScanTime was deliberately left untouched, so it stays
+		// due and gets retried soon, rather than silently waiting for the next cron fire (which
+		// could be a full day away).
+		return ctrl.Result{RequeueAfter: rolloutRequeue}, nil
 	}
 
 	// Pick up the next due component (if any) right away: cve.ListCVEsForImage/
 	// kube.ScanImagesWithTrivyJob are synchronous and can block for minutes, so bounding each
-	// Reconcile call to one scan keeps that blocking time independent of fleet size.
-	return ctrl.Result{Requeue: true}, nil
+	// Reconcile call to one scan keeps that blocking time independent of fleet size. A small
+	// positive RequeueAfter (rather than Requeue: true) avoids controller-runtime's rate-limited
+	// requeue path, so processing several due components in a row doesn't accrue backoff.
+	return ctrl.Result{RequeueAfter: time.Second}, nil
 }
 
 // wantedComponents resolves spec.components (every supported component, if empty) to a sorted
@@ -191,60 +209,77 @@ func (r *CveScanReconciler) nextDueComponent(ctx context.Context, wanted []strin
 }
 
 // scanComponent scans one component's currently running image and writes the result to its
-// ComponentCveReport, creating it if this is the component's first scan.
-func (r *CveScanReconciler) scanComponent(ctx context.Context, name string) error {
+// ComponentCveReport, creating it if this is the component's first scan. retrySoon is true when
+// the attempt failed for a reason expected to be transient (a flaky read, a scan error): callers
+// must not treat the schedule as satisfied for it, since LastScanTime is deliberately left
+// unchanged on those paths - advancing it would strand the component until the next cron fire,
+// possibly a full day away, over what might be a momentary blip.
+func (r *CveScanReconciler) scanComponent(ctx context.Context, name string) (retrySoon bool, err error) {
 	var report v1alpha1.ComponentCveReport
-	if err := r.Get(ctx, client.ObjectKey{Name: name}, &report); err != nil {
-		if !k8serrors.IsNotFound(err) {
-			return fmt.Errorf("failed to get ComponentCveReport %q: %w", name, err)
+	if getErr := r.Get(ctx, client.ObjectKey{Name: name}, &report); getErr != nil {
+		if !k8serrors.IsNotFound(getErr) {
+			return false, fmt.Errorf("failed to get ComponentCveReport %q: %w", name, getErr)
 		}
 		report = v1alpha1.ComponentCveReport{ObjectMeta: metav1.ObjectMeta{Name: name}}
-		if err := r.Create(ctx, &report); err != nil {
-			return fmt.Errorf("failed to create ComponentCveReport %q: %w", name, err)
+		if createErr := r.Create(ctx, &report); createErr != nil {
+			return false, fmt.Errorf("failed to create ComponentCveReport %q: %w", name, createErr)
 		}
 	}
 
 	report.Status.Component = name
-	report.Status.LastScanTime = metav1.NewTime(r.now())
 
-	component, err := components.Resolve(name)
-	if err != nil {
-		setReady(&report, metav1.ConditionFalse, "UnsupportedComponent", err.Error())
-		return r.Status().Update(ctx, &report)
+	component, resolveErr := components.Resolve(name)
+	if resolveErr != nil {
+		report.Status.LastScanTime = metav1.NewTime(r.now())
+		setReady(&report, metav1.ConditionFalse, "UnsupportedComponent", resolveErr.Error())
+		return false, r.Status().Update(ctx, &report)
 	}
 
 	enabled, err := r.Ops.PrimeEnabled(component.HelmChartConfigName)
 	if err != nil {
-		return fmt.Errorf("failed to query HelmChart for prime check: %w", err)
+		return false, fmt.Errorf("failed to query HelmChart for prime check: %w", err)
 	}
 	if !enabled {
+		report.Status.LastScanTime = metav1.NewTime(r.now())
 		report.Status.ScannedImage = ""
 		report.Status.ScannedTag = ""
 		report.Status.Findings = nil
 		report.Status.CriticalCount = 0
 		report.Status.HighCount = 0
 		setReady(&report, metav1.ConditionFalse, "NotPrime", "rke2-patcher can only scan components in prime RKE2 clusters (prime.enabled must be true)")
-		return r.Status().Update(ctx, &report)
+		return false, r.Status().Update(ctx, &report)
 	}
 
 	images, err := r.Ops.RunningImages(component)
 	if err != nil {
 		setReady(&report, metav1.ConditionFalse, "RunningImagesUnavailable", err.Error())
-		return r.Status().Update(ctx, &report)
+		if statusErr := r.Status().Update(ctx, &report); statusErr != nil {
+			return false, statusErr
+		}
+		return true, nil
 	}
 	if len(images) == 0 {
+		report.Status.LastScanTime = metav1.NewTime(r.now())
 		setReady(&report, metav1.ConditionFalse, "NoRunningPods", fmt.Sprintf("no running pods found for %s", name))
-		return r.Status().Update(ctx, &report)
+		return false, r.Status().Update(ctx, &report)
 	}
 
-	imageRepo, tag := kube.SplitImage(images[0].Image)
+	// Scan the exact reference the pod runs, digest or tag - kube.SplitImage deliberately returns
+	// a bare "sha256:<digest>" for a digest-pinned image, which is only valid for display, not for
+	// reconstructing a scannable reference (joining it back with ":" would produce
+	// "repo:sha256:<digest>", not the "repo@sha256:<digest>" the scanner needs).
+	image := images[0].Image
+	imageRepo, tag := kube.SplitImage(image)
 	report.Status.ScannedImage = imageRepo
 	report.Status.ScannedTag = tag
 
-	result, err := r.Ops.ScanImage(imageRepo + ":" + tag)
+	result, err := r.Ops.ScanImage(image)
 	if err != nil {
 		setReady(&report, metav1.ConditionFalse, "ScanFailed", err.Error())
-		return r.Status().Update(ctx, &report)
+		if statusErr := r.Status().Update(ctx, &report); statusErr != nil {
+			return false, statusErr
+		}
+		return true, nil
 	}
 
 	findings := make([]v1alpha1.Finding, 0, len(result.CVEs))
@@ -261,9 +296,10 @@ func (r *CveScanReconciler) scanComponent(ctx context.Context, name string) erro
 	report.Status.Findings = findings
 	report.Status.CriticalCount = critical
 	report.Status.HighCount = high
-	setReady(&report, metav1.ConditionTrue, "Scanned", fmt.Sprintf("scanned %s:%s", imageRepo, tag))
+	report.Status.LastScanTime = metav1.NewTime(r.now())
+	setReady(&report, metav1.ConditionTrue, "Scanned", fmt.Sprintf("scanned %s", image))
 
-	return r.Status().Update(ctx, &report)
+	return false, r.Status().Update(ctx, &report)
 }
 
 func setReady(report *v1alpha1.ComponentCveReport, status metav1.ConditionStatus, reason string, message string) {
