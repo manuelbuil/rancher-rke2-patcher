@@ -262,3 +262,89 @@ func TestRunningImagesUnavailableDoesNotFailReconcile(t *testing.T) {
 		t.Fatalf("expected Ready=False/RunningImagesUnavailable, got %+v", ready)
 	}
 }
+
+// Transient failures (a flaky RunningImages read, a failed scan) must not advance LastScanTime:
+// doing so would strand the component until the next cron fire - possibly a full day away - over
+// what might be a momentary blip. Reconcile must also retry soon rather than wait that long.
+func TestTransientFailuresDoNotAdvanceSchedule(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		scanner *fakeScanner
+	}{
+		{name: "running images unavailable", scanner: &fakeScanner{prime: true, runningImgErr: errors.New("transient read error")}},
+		{name: "scan failed", scanner: &fakeScanner{prime: true, images: []string{scannedImage + ":" + scannedTag}, scanErr: errors.New("registry pull failed")}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := newPolicy()
+			r, c := newReconciler(t, tt.scanner, policy)
+			r.Clock = func() time.Time { return policy.CreationTimestamp.Time.Add(25 * time.Hour) }
+
+			result := runReconcile(t, r)
+
+			if result.RequeueAfter != rolloutRequeue {
+				t.Fatalf("expected a %s retry after a transient failure, got requeue after %s", rolloutRequeue, result.RequeueAfter)
+			}
+
+			var report v1alpha1.ComponentCveReport
+			if err := c.Get(context.Background(), client.ObjectKey{Name: "rke2-traefik"}, &report); err != nil {
+				t.Fatalf("expected a ComponentCveReport to be written: %v", err)
+			}
+			if !report.Status.LastScanTime.IsZero() {
+				t.Fatalf("expected LastScanTime to stay unset after a transient failure, got %v", report.Status.LastScanTime)
+			}
+		})
+	}
+}
+
+// A digest-pinned running image must be scanned using its exact reference. kube.SplitImage
+// returns a bare "sha256:<digest>" for display purposes; reconstructing "repo:sha256:<digest>"
+// from that (joining with ":" instead of "@") is not a valid, scannable image reference.
+func TestScanUsesDigestPinnedImageReferenceVerbatim(t *testing.T) {
+	const digestImage = scannedImage + "@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	scanner := &fakeScanner{prime: true, images: []string{digestImage}}
+	policy := newPolicy()
+	r, c := newReconciler(t, scanner, policy)
+	r.Clock = func() time.Time { return policy.CreationTimestamp.Time.Add(25 * time.Hour) }
+
+	runReconcile(t, r)
+
+	if scanner.scannedImageRef != digestImage {
+		t.Fatalf("expected the scanner to receive the original digest reference %q, got %q", digestImage, scanner.scannedImageRef)
+	}
+
+	var report v1alpha1.ComponentCveReport
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "rke2-traefik"}, &report); err != nil {
+		t.Fatalf("expected a ComponentCveReport to be written: %v", err)
+	}
+	if report.Status.ScannedImage != scannedImage {
+		t.Fatalf("unexpected scanned image: %q", report.Status.ScannedImage)
+	}
+	if report.Status.ScannedTag != "sha256:1111111111111111111111111111111111111111111111111111111111111111" {
+		t.Fatalf("unexpected scanned tag/digest: %q", report.Status.ScannedTag)
+	}
+}
+
+// Schedule evaluation must be anchored to UTC regardless of the controller pod's local timezone -
+// cron.ParseStandard defaults to time.Local, which would otherwise make "0 12 * * *" fire at a
+// different wall-clock time depending on where the pod happens to run.
+func TestParseScheduleUTCIgnoresPodLocalTimezone(t *testing.T) {
+	originalLocal := time.Local
+	t.Cleanup(func() { time.Local = originalLocal })
+
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skipf("IANA tzdata not available in this environment: %v", err)
+	}
+	time.Local = loc
+
+	schedule, err := parseScheduleUTC("0 12 * * *")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	from := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	next := schedule.Next(from).UTC()
+	if next.Hour() != 12 || next.Minute() != 0 {
+		t.Fatalf("expected the next fire at 12:00 UTC regardless of the pod's local timezone, got %v", next)
+	}
+}
