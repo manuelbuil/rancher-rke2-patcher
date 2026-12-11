@@ -36,7 +36,7 @@ func Source() (string, error) {
 	if scheme != "http" && scheme != "https" {
 		return "", fmt.Errorf("invalid %s value %q: scheme must be http or https", ReportURLEnv, raw)
 	}
-	if strings.TrimSpace(parsed.Host) == "" {
+	if strings.TrimSpace(parsed.Hostname()) == "" {
 		return "", fmt.Errorf("invalid %s value %q: missing host", ReportURLEnv, raw)
 	}
 

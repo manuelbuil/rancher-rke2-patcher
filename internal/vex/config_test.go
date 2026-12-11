@@ -34,6 +34,7 @@ func TestSourceRejectsInvalidValues(t *testing.T) {
 		{name: "missing scheme", value: "mirror.internal/report.json.gz"},
 		{name: "unsupported scheme", value: "ftp://mirror.internal/report.json.gz"},
 		{name: "missing host", value: "https:///report.json.gz"},
+		{name: "empty host with port", value: "http://:8080/report.json.gz"},
 		{name: "not a URL", value: "not a url"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
