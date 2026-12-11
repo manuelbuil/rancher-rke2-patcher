@@ -181,6 +181,128 @@ func TestNonPrimeBlocksScan(t *testing.T) {
 	}
 }
 
+// NotPrime must not advance LastScanTime - doing so would strand the component until the next
+// cron fire (possibly a full day away) once the cluster does become prime - but it also must not
+// retry on rolloutRequeue's fast cadence, which would busy-loop a cluster that is never going to
+// be prime. It gets its own, slower steadyRequeue cadence instead.
+func TestNotPrimeDoesNotAdvanceScheduleAndUsesSteadyRequeue(t *testing.T) {
+	scanner := &fakeScanner{prime: false, images: []string{scannedImage + ":" + scannedTag}}
+	policy := newPolicy()
+	r, c := newReconciler(t, scanner, policy)
+	r.Clock = func() time.Time { return policy.CreationTimestamp.Time.Add(25 * time.Hour) }
+
+	result := runReconcile(t, r)
+
+	if result.RequeueAfter != steadyRequeue {
+		t.Fatalf("expected a %s requeue for a not-prime cluster, got %s", steadyRequeue, result.RequeueAfter)
+	}
+
+	var report v1alpha1.ComponentCveReport
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "rke2-traefik"}, &report); err != nil {
+		t.Fatalf("expected a ComponentCveReport to be written: %v", err)
+	}
+	if !report.Status.LastScanTime.IsZero() {
+		t.Fatalf("expected LastScanTime to stay unset while not prime, got %v", report.Status.LastScanTime)
+	}
+}
+
+// backdateReadyCondition rewrites a ComponentCveReport's Ready condition's LastTransitionTime,
+// simulating "this has been failing for a while" without actually waiting, mirroring the
+// equivalent helper in imagepatch_controller_test.go.
+func backdateReadyCondition(t *testing.T, c client.Client, name string, age time.Duration) {
+	t.Helper()
+	var report v1alpha1.ComponentCveReport
+	if err := c.Get(context.Background(), client.ObjectKey{Name: name}, &report); err != nil {
+		t.Fatalf("failed to get ComponentCveReport %q: %v", name, err)
+	}
+	condition := meta.FindStatusCondition(report.Status.Conditions, v1alpha1.ConditionReady)
+	if condition == nil {
+		t.Fatalf("ComponentCveReport %q has no Ready condition yet", name)
+	}
+	condition.LastTransitionTime = metav1.NewTime(time.Now().Add(-age))
+	if err := c.Status().Update(context.Background(), &report); err != nil {
+		t.Fatalf("backdate Ready condition: %v", err)
+	}
+}
+
+// A workload that is durably absent from this cluster (an optional default component that was
+// never installed) surfaces the same RunningImagesUnavailable error as a momentary flaky read.
+// Within readyGracePeriod it must keep retrying on rolloutRequeue without advancing the schedule
+// (covered by TestTransientFailuresDoNotAdvanceSchedule); past readyGracePeriod it must stop
+// busy-looping and fall back to the normal schedule cadence instead of retrying forever.
+func TestRunningImagesUnavailablePastGracePeriodAdvancesSchedule(t *testing.T) {
+	scanner := &fakeScanner{prime: true, runningImgErr: errors.New("workload not found")}
+	policy := newPolicy()
+	r, c := newReconciler(t, scanner, policy)
+	r.Clock = func() time.Time { return policy.CreationTimestamp.Time.Add(25 * time.Hour) }
+
+	// First reconcile: within grace, keeps retrying fast without advancing the schedule.
+	result := runReconcile(t, r)
+	if result.RequeueAfter != rolloutRequeue {
+		t.Fatalf("expected a %s retry within the grace period, got %s", rolloutRequeue, result.RequeueAfter)
+	}
+
+	backdateReadyCondition(t, c, "rke2-traefik", readyGracePeriod+time.Minute)
+
+	result = runReconcile(t, r)
+	if result.RequeueAfter != time.Second {
+		t.Fatalf("expected the standard next-component cadence past the grace period, got %s", result.RequeueAfter)
+	}
+
+	var report v1alpha1.ComponentCveReport
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "rke2-traefik"}, &report); err != nil {
+		t.Fatalf("expected a ComponentCveReport to be written: %v", err)
+	}
+	if report.Status.LastScanTime.IsZero() {
+		t.Fatalf("expected LastScanTime to advance once the absence no longer looks transient")
+	}
+}
+
+// A scan failure must not leave the report's ScannedImage/ScannedTag pointing at the new,
+// never-actually-scanned image while Findings and LastScanTime still describe a different,
+// previous successful scan.
+func TestScanFailureDoesNotOverwritePreviousImageIdentity(t *testing.T) {
+	const previousImage = "rancher/hardened-traefik"
+	const previousTag = "v3.3.3-build20260601"
+	existing := &v1alpha1.ComponentCveReport{
+		ObjectMeta: metav1.ObjectMeta{Name: "rke2-traefik"},
+		Status: v1alpha1.ComponentCveReportStatus{
+			Component:     "rke2-traefik",
+			ScannedImage:  previousImage,
+			ScannedTag:    previousTag,
+			Findings:      []v1alpha1.Finding{{ID: "CVE-2026-0", Severity: "HIGH"}},
+			CriticalCount: 0,
+			HighCount:     1,
+			LastScanTime:  metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)),
+		},
+	}
+	scanner := &fakeScanner{
+		prime:   true,
+		images:  []string{scannedImage + ":" + scannedTag},
+		scanErr: errors.New("registry pull failed"),
+	}
+	policy := newPolicy()
+	r, c := newReconciler(t, scanner, policy, existing)
+	r.Clock = func() time.Time { return policy.CreationTimestamp.Time.Add(25 * time.Hour) }
+
+	runReconcile(t, r)
+
+	var report v1alpha1.ComponentCveReport
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "rke2-traefik"}, &report); err != nil {
+		t.Fatalf("expected a ComponentCveReport to be written: %v", err)
+	}
+	if report.Status.ScannedImage != previousImage || report.Status.ScannedTag != previousTag {
+		t.Fatalf("expected the previous scan's image identity to be preserved on failure, got %+v", report.Status)
+	}
+	if len(report.Status.Findings) != 1 || report.Status.HighCount != 1 {
+		t.Fatalf("expected the previous scan's findings to be preserved on failure, got %+v", report.Status)
+	}
+	ready := meta.FindStatusCondition(report.Status.Conditions, v1alpha1.ConditionReady)
+	if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != "ScanFailed" {
+		t.Fatalf("expected Ready=False/ScanFailed, got %+v", ready)
+	}
+}
+
 // Suspend just skips scanning; it does not touch existing reports.
 func TestSuspendSkipsScanning(t *testing.T) {
 	scanner := &fakeScanner{prime: true, images: []string{scannedImage + ":" + scannedTag}}
