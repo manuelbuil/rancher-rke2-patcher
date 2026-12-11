@@ -37,19 +37,8 @@ type CveScanOperations struct {
 // DefaultCveScanOperations talks to the real cluster and scanner, like the CLI does
 func DefaultCveScanOperations() CveScanOperations {
 	return CveScanOperations{
-		// Mirrors ImagePatch's own DefaultOperations.PrimeEnabled: there is no shared
-		// kube.IsPrimeEnabled helper to call here.
 		PrimeEnabled: func(chartName string) (bool, error) {
-			charts, err := kube.ListHelmChartsByIdentity(chartName, helmChartConfigNamespace)
-			if err != nil {
-				return false, err
-			}
-			for _, chart := range charts {
-				if enabled, err := kube.ExtractPrimeEnabledFromHelmChart(chart.Content); err == nil && enabled {
-					return true, nil
-				}
-			}
-			return false, nil
+			return kube.IsPrimeEnabled(chartName, helmChartConfigNamespace)
 		},
 		RunningImages: func(component components.Component) ([]kube.PodImageSummary, error) {
 			return kube.ListRunningImages(component.Workload, component.Repository)
