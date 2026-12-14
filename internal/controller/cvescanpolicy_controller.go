@@ -237,11 +237,11 @@ func (r *CveScanReconciler) nextDueComponent(ctx context.Context, wanted []strin
 //
 // A positive returned duration means the attempt did not advance the schedule and the caller
 // should retry on that cadence instead of waiting for the next cron fire, possibly a full day
-// away: rolloutRequeue for a reason expected to be transient (a flaky read, a scan error),
-// steadyRequeue for NotPrime (retrying every rolloutRequeue would busy-loop a cluster that is never
-// going to be prime). A returned duration of zero means the schedule was satisfied one way or
-// another (scanned, unsupported, or no running pods) and the caller should move on to the next due
-// component.
+// away: rolloutRequeue for a reason expected to be transient (a flaky read, a scan error, a rollout
+// still splitting pods across two distinct images), steadyRequeue for NotPrime (retrying every
+// rolloutRequeue would busy-loop a cluster that is never going to be prime). A returned duration of
+// zero means the schedule was satisfied one way or another (scanned, unsupported, or no running
+// pods) and the caller should move on to the next due component.
 func (r *CveScanReconciler) scanComponent(ctx context.Context, name string) (time.Duration, error) {
 	var report v1alpha1.ComponentCveReport
 	if getErr := r.Get(ctx, client.ObjectKey{Name: name}, &report); getErr != nil {
@@ -301,6 +301,19 @@ func (r *CveScanReconciler) scanComponent(ctx context.Context, name string) (tim
 		report.Status.LastScanTime = metav1.NewTime(r.now())
 		setReady(&report, metav1.ConditionFalse, "NoRunningPods", fmt.Sprintf("no running pods found for %s", name))
 		return 0, r.Status().Update(ctx, &report)
+	}
+	if len(images) > 1 {
+		// kube.ListRunningImages already dedupes by distinct image, so more than one entry here
+		// means a rollout is actively splitting pods across two different images. Scanning only the
+		// majority image (images[0]) would silently miss a real vulnerability on the other one while
+		// still reporting Ready=True as if the component were fully, freshly scanned. Treat this the
+		// same as any other not-yet-stable state: leave the report untouched and retry until the
+		// rollout converges to a single image, rather than guessing.
+		setReady(&report, metav1.ConditionFalse, "RolloutInProgress", fmt.Sprintf("%d distinct images currently running for %s, waiting for the rollout to converge before scanning", len(images), name))
+		if statusErr := r.Status().Update(ctx, &report); statusErr != nil {
+			return 0, statusErr
+		}
+		return rolloutRequeue, nil
 	}
 
 	// Scan the exact reference the pod runs, digest or tag - kube.SplitImage deliberately returns

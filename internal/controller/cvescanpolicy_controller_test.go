@@ -283,6 +283,37 @@ func TestRunningImagesUnavailableNeverAdvancesLastScanTime(t *testing.T) {
 	}
 }
 
+// A rollout in progress can have pods running two distinct images at once. Scanning only the
+// majority image here would silently miss a real vulnerability on the other one while still
+// reporting Ready=True, so this must be treated the same as any other not-yet-stable state: no
+// scan, no schedule consumed, retry shortly.
+func TestMultipleRunningImagesDoesNotScanAndRetries(t *testing.T) {
+	scanner := &fakeScanner{prime: true, images: []string{scannedImage + ":" + scannedTag, scannedImage + ":v3.3.5-build20260901"}}
+	policy := newPolicy()
+	r, c := newReconciler(t, scanner, policy)
+	r.Clock = func() time.Time { return policy.CreationTimestamp.Time.Add(25 * time.Hour) }
+
+	result := runReconcile(t, r)
+	if result.RequeueAfter != rolloutRequeue {
+		t.Fatalf("expected a %s retry, got %s", rolloutRequeue, result.RequeueAfter)
+	}
+	if scanner.scannedImageRef != "" {
+		t.Fatalf("expected no image to be scanned while multiple images are running, got %q", scanner.scannedImageRef)
+	}
+
+	var report v1alpha1.ComponentCveReport
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "rke2-traefik"}, &report); err != nil {
+		t.Fatalf("expected a ComponentCveReport to be written: %v", err)
+	}
+	if !report.Status.LastScanTime.IsZero() {
+		t.Fatalf("expected LastScanTime to stay zero while multiple images are running, got %v", report.Status.LastScanTime)
+	}
+	ready := meta.FindStatusCondition(report.Status.Conditions, v1alpha1.ConditionReady)
+	if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != "RolloutInProgress" {
+		t.Fatalf("expected Ready=False/RolloutInProgress, got %+v", ready)
+	}
+}
+
 // A persistently failing component must not starve other due components: nextDueComponent must
 // keep giving the healthy one a turn, picking the least-recently-attempted due component rather
 // than always the first in sort order.
