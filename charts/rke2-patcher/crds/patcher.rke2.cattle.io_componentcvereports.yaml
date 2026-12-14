@@ -144,6 +144,15 @@ spec:
                 type: array
               highCount:
                 type: integer
+              lastAttemptTime:
+                description: |-
+                  LastAttemptTime is when the controller last tried to process this component, whether or not
+                  that attempt produced a scan. It is distinct from LastScanTime (which only advances on an
+                  actual successful scan, so stale Findings never look freshly observed) and drives fair
+                  selection among several due components: the least-recently-attempted one goes next, so one
+                  persistently failing component cannot starve the others.
+                format: date-time
+                type: string
               lastScanTime:
                 format: date-time
                 type: string

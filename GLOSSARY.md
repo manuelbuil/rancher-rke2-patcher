@@ -154,7 +154,13 @@ Added to stop brief, expected churn (e.g. a pod mid-restart) from looking like a
   `status.criticalCount`/`highCount`, `status.lastScanTime`, a `Ready` condition). Unlike
   `ImagePatch`, this is genuinely persisted observed data - there is no live source to re-derive a
   past scan result from, so this is the one place the "nothing is cached as truth" principle above
-  does not apply.
+  does not apply. `status.lastScanTime` only ever advances when a scan actually ran - never on
+  `NotPrime`, a `RunningImages` read failure, or a scan failure - so `status.findings` can never
+  look more freshly observed than they really are; those non-scan outcomes also leave
+  `status.findings`/`scannedImage`/`scannedTag` untouched, only flipping the `Ready` condition, so a
+  report never confuses "no new data" with "scanned, nothing found". `status.lastAttemptTime`, in
+  contrast, advances on every attempt regardless of outcome, and exists purely to drive fair
+  component selection (see below).
 - **`CveScanReconciler`** (`internal/controller/cvescanpolicy_controller.go`): a second controller
   registered in the same manager/Deployment as the `ImagePatch` reconciler (no separate pod). It
   watches only `CveScanPolicy` and otherwise drives its own periodic ticks via
@@ -167,7 +173,11 @@ Added to stop brief, expected churn (e.g. a pod mid-restart) from looking like a
   computed from its `ComponentCveReport.status.lastScanTime` - or, if it has never been scanned,
   from the `CveScanPolicy`'s own `creationTimestamp`. This is why the first scan of a newly
   created policy happens after one full `Schedule` interval, not immediately (`CronJob`-style),
-  and why no "last run" timestamp is stored anywhere but on the report itself.
+  and why no "last run" timestamp is stored anywhere but on the report itself. When more than one
+  component is due at once, `nextDueComponent` picks the **least recently attempted** one
+  (`status.lastAttemptTime`), not the first by name: since a persistently failing component never
+  advances `lastScanTime` and so stays due forever, always picking the same (e.g. alphabetically
+  first) due component would let it starve every other due component indefinitely.
 - Removing a component from `spec.components` deletes that component's `ComponentCveReport`
   (`pruneOrphanReports`); deleting the `CveScanPolicy` itself does **not** cascade-delete any
   report - they are not owner-referenced to it, so a fleet's scan history survives the policy's

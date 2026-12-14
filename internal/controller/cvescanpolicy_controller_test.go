@@ -206,56 +206,131 @@ func TestNotPrimeDoesNotAdvanceScheduleAndUsesSteadyRequeue(t *testing.T) {
 	}
 }
 
-// backdateReadyCondition rewrites a ComponentCveReport's Ready condition's LastTransitionTime,
-// simulating "this has been failing for a while" without actually waiting, mirroring the
-// equivalent helper in imagepatch_controller_test.go.
-func backdateReadyCondition(t *testing.T, c client.Client, name string, age time.Duration) {
-	t.Helper()
-	var report v1alpha1.ComponentCveReport
-	if err := c.Get(context.Background(), client.ObjectKey{Name: name}, &report); err != nil {
-		t.Fatalf("failed to get ComponentCveReport %q: %v", name, err)
+// Going NotPrime after a previous successful scan must not wipe that scan's results: no new scan
+// happened, so the last real observation should stay visible (just marked Ready=False/NotPrime),
+// rather than being cleared to "0 findings" - which would look like a clean scan, not missing data.
+func TestNotPrimePreservesPreviousScanResults(t *testing.T) {
+	existing := &v1alpha1.ComponentCveReport{
+		ObjectMeta: metav1.ObjectMeta{Name: "rke2-traefik"},
+		Status: v1alpha1.ComponentCveReportStatus{
+			Component:     "rke2-traefik",
+			ScannedImage:  scannedImage,
+			ScannedTag:    scannedTag,
+			Findings:      []v1alpha1.Finding{{ID: "CVE-2026-0", Severity: "CRITICAL"}},
+			CriticalCount: 1,
+			LastScanTime:  metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)),
+		},
 	}
-	condition := meta.FindStatusCondition(report.Status.Conditions, v1alpha1.ConditionReady)
-	if condition == nil {
-		t.Fatalf("ComponentCveReport %q has no Ready condition yet", name)
-	}
-	condition.LastTransitionTime = metav1.NewTime(time.Now().Add(-age))
-	if err := c.Status().Update(context.Background(), &report); err != nil {
-		t.Fatalf("backdate Ready condition: %v", err)
-	}
-}
-
-// A workload that is durably absent from this cluster (an optional default component that was
-// never installed) surfaces the same RunningImagesUnavailable error as a momentary flaky read.
-// Within readyGracePeriod it must keep retrying on rolloutRequeue without advancing the schedule
-// (covered by TestTransientFailuresDoNotAdvanceSchedule); past readyGracePeriod it must stop
-// busy-looping and fall back to the normal schedule cadence instead of retrying forever.
-func TestRunningImagesUnavailablePastGracePeriodAdvancesSchedule(t *testing.T) {
-	scanner := &fakeScanner{prime: true, runningImgErr: errors.New("workload not found")}
+	scanner := &fakeScanner{prime: false, images: []string{scannedImage + ":" + scannedTag}}
 	policy := newPolicy()
-	r, c := newReconciler(t, scanner, policy)
+	r, c := newReconciler(t, scanner, policy, existing)
 	r.Clock = func() time.Time { return policy.CreationTimestamp.Time.Add(25 * time.Hour) }
 
-	// First reconcile: within grace, keeps retrying fast without advancing the schedule.
-	result := runReconcile(t, r)
-	if result.RequeueAfter != rolloutRequeue {
-		t.Fatalf("expected a %s retry within the grace period, got %s", rolloutRequeue, result.RequeueAfter)
-	}
-
-	backdateReadyCondition(t, c, "rke2-traefik", readyGracePeriod+time.Minute)
-
-	result = runReconcile(t, r)
-	if result.RequeueAfter != time.Second {
-		t.Fatalf("expected the standard next-component cadence past the grace period, got %s", result.RequeueAfter)
-	}
+	runReconcile(t, r)
 
 	var report v1alpha1.ComponentCveReport
 	if err := c.Get(context.Background(), client.ObjectKey{Name: "rke2-traefik"}, &report); err != nil {
 		t.Fatalf("expected a ComponentCveReport to be written: %v", err)
 	}
-	if report.Status.LastScanTime.IsZero() {
-		t.Fatalf("expected LastScanTime to advance once the absence no longer looks transient")
+	if report.Status.ScannedImage != scannedImage || report.Status.ScannedTag != scannedTag {
+		t.Fatalf("expected the previous scan's image identity to be preserved, got %+v", report.Status)
 	}
+	if len(report.Status.Findings) != 1 || report.Status.CriticalCount != 1 {
+		t.Fatalf("expected the previous scan's findings to be preserved, got %+v", report.Status)
+	}
+	if !report.Status.LastScanTime.Time.Equal(existing.Status.LastScanTime.Time) {
+		t.Fatalf("expected LastScanTime to stay at the previous scan's time, got %v", report.Status.LastScanTime)
+	}
+	ready := meta.FindStatusCondition(report.Status.Conditions, v1alpha1.ConditionReady)
+	if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != "NotPrime" {
+		t.Fatalf("expected Ready=False/NotPrime, got %+v", ready)
+	}
+}
+
+// A workload that is durably absent from this cluster (an optional default component that was
+// never installed) surfaces the same RunningImagesUnavailable error as a momentary flaky read, and
+// kube.ListRunningImages does not distinguish the two. LastScanTime must never advance for it, no
+// matter how many times it is retried - advancing it would make its stale Findings (if any) look
+// freshly observed. LastAttemptTime, in contrast, must advance every time: it is what lets
+// nextDueComponent give other due components a fair turn instead of starving on this one forever
+// (covered by TestPersistentFailureDoesNotStarveOtherDueComponents).
+func TestRunningImagesUnavailableNeverAdvancesLastScanTime(t *testing.T) {
+	scanner := &fakeScanner{prime: true, runningImgErr: errors.New("workload not found")}
+	policy := newPolicy()
+	r, c := newReconciler(t, scanner, policy)
+	tick := 0
+	r.Clock = func() time.Time { return policy.CreationTimestamp.Time.Add(25*time.Hour + time.Duration(tick)*time.Second) }
+
+	var lastAttempt metav1.Time
+	for i := 0; i < 5; i++ {
+		tick = i
+		result := runReconcile(t, r)
+		if result.RequeueAfter != rolloutRequeue {
+			t.Fatalf("attempt %d: expected a %s retry, got %s", i, rolloutRequeue, result.RequeueAfter)
+		}
+
+		var report v1alpha1.ComponentCveReport
+		if err := c.Get(context.Background(), client.ObjectKey{Name: "rke2-traefik"}, &report); err != nil {
+			t.Fatalf("attempt %d: expected a ComponentCveReport to be written: %v", i, err)
+		}
+		if !report.Status.LastScanTime.IsZero() {
+			t.Fatalf("attempt %d: expected LastScanTime to never advance, got %v", i, report.Status.LastScanTime)
+		}
+		if !report.Status.LastAttemptTime.Time.After(lastAttempt.Time) {
+			t.Fatalf("attempt %d: expected LastAttemptTime to advance each attempt, got %v (previous %v)", i, report.Status.LastAttemptTime, lastAttempt)
+		}
+		lastAttempt = report.Status.LastAttemptTime
+	}
+}
+
+// A persistently failing component must not starve other due components: nextDueComponent must
+// keep giving the healthy one a turn, picking the least-recently-attempted due component rather
+// than always the first in sort order.
+func TestPersistentFailureDoesNotStarveOtherDueComponents(t *testing.T) {
+	const failingComponent = "rke2-coredns" // sorts before rke2-traefik
+	const healthyComponent = "rke2-traefik"
+
+	ops := CveScanOperations{
+		PrimeEnabled: func(string) (bool, error) { return true, nil },
+		ScanImage: func(image string) (cve.ResultCVEs, error) {
+			return cve.ResultCVEs{}, nil
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(newTestScheme(t)).
+		WithStatusSubresource(&v1alpha1.ComponentCveReport{}).
+		Build()
+
+	policy := newPolicy(func(p *v1alpha1.CveScanPolicy) {
+		p.Spec.Components = []string{healthyComponent, failingComponent}
+	})
+	if err := fakeClient.Create(context.Background(), policy); err != nil {
+		t.Fatalf("failed to create policy: %v", err)
+	}
+
+	// RunningImages fails only for the failing component, so it never advances LastScanTime and
+	// stays due forever; the healthy component should still get scanned despite that.
+	ops.RunningImages = func(component components.Component) ([]kube.PodImageSummary, error) {
+		if component.Name == failingComponent {
+			return nil, errors.New("workload not found")
+		}
+		return []kube.PodImageSummary{{Image: scannedImage + ":" + scannedTag, Count: 1}}, nil
+	}
+
+	r := &CveScanReconciler{Client: fakeClient, Ops: ops}
+	r.Clock = func() time.Time { return policy.CreationTimestamp.Time.Add(25 * time.Hour) }
+
+	for i := 0; i < 5; i++ {
+		runReconcile(t, r)
+
+		var healthyReport v1alpha1.ComponentCveReport
+		if err := fakeClient.Get(context.Background(), client.ObjectKey{Name: healthyComponent}, &healthyReport); err == nil &&
+			!healthyReport.Status.LastScanTime.IsZero() {
+			return // the healthy component got its turn and was scanned - starvation did not happen
+		}
+	}
+	t.Fatalf("expected %q to be scanned within a few reconciles despite %q persistently failing", healthyComponent, failingComponent)
 }
 
 // A scan failure must not leave the report's ScannedImage/ScannedTag pointing at the new,

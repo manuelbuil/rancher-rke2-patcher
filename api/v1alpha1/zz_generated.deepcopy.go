@@ -71,6 +71,7 @@ func (in *ComponentCveReportList) DeepCopyObject() runtime.Object {
 func (in *ComponentCveReportStatus) DeepCopyInto(out *ComponentCveReportStatus) {
 	*out = *in
 	in.LastScanTime.DeepCopyInto(&out.LastScanTime)
+	in.LastAttemptTime.DeepCopyInto(&out.LastAttemptTime)
 	if in.Findings != nil {
 		in, out := &in.Findings, &out.Findings
 		*out = make([]Finding, len(*in))

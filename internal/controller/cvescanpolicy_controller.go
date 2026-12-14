@@ -179,52 +179,69 @@ func (r *CveScanReconciler) pruneOrphanReports(ctx context.Context, wanted []str
 	return nil
 }
 
-// nextDueComponent returns the first (sorted) wanted component whose next scheduled scan time
-// has arrived, or "" and the earliest upcoming scan time across all wanted components if none is
-// due yet. A component with no ComponentCveReport yet is scheduled from the policy's
-// CreationTimestamp, not from now: like a CronJob, the first scan happens after one full
+// nextDueComponent returns the wanted component whose next scheduled scan time has arrived and
+// which was least recently attempted, or "" and the earliest upcoming scan time across all wanted
+// components if none is due yet. A component with no ComponentCveReport yet is scheduled from the
+// policy's CreationTimestamp, not from now: like a CronJob, the first scan happens after one full
 // Schedule interval, not immediately on creation.
+//
+// Picking the least-recently-attempted due component, rather than always the first in sort order,
+// matters because a persistently failing component never advances LastScanTime and so stays due
+// forever: always picking the first due component by name would let it monopolize every Reconcile
+// tick and starve every other due component. LastAttemptTime (updated on every scanComponent call,
+// success or failure) gives each due component a fair turn instead.
 func (r *CveScanReconciler) nextDueComponent(ctx context.Context, wanted []string, schedule cron.Schedule, policy *v1alpha1.CveScanPolicy, now time.Time) (string, time.Time, error) {
 	var earliestNext time.Time
+	var chosen string
+	var chosenLastAttempt time.Time
 	for _, name := range wanted {
 		var report v1alpha1.ComponentCveReport
 		err := r.Get(ctx, client.ObjectKey{Name: name}, &report)
 		reference := policy.CreationTimestamp.Time
+		var lastAttempt time.Time
 		switch {
 		case err == nil:
 			reference = report.Status.LastScanTime.Time
+			lastAttempt = report.Status.LastAttemptTime.Time
 		case k8serrors.IsNotFound(err):
-			// never scanned: reference stays the policy's creation time
+			// never scanned or attempted: reference/lastAttempt stay zero
 		default:
 			return "", time.Time{}, fmt.Errorf("failed to get ComponentCveReport %q: %w", name, err)
 		}
 
 		next := schedule.Next(reference)
 		if !now.Before(next) {
-			return name, time.Time{}, nil
+			if chosen == "" || lastAttempt.Before(chosenLastAttempt) {
+				chosen = name
+				chosenLastAttempt = lastAttempt
+			}
+			continue
 		}
 		if earliestNext.IsZero() || next.Before(earliestNext) {
 			earliestNext = next
 		}
 	}
+	if chosen != "" {
+		return chosen, time.Time{}, nil
+	}
 	return "", earliestNext, nil
 }
 
 // scanComponent scans one component's currently running image and writes the result to its
-// ComponentCveReport, creating it if this is the component's first scan. A positive returned
-// duration means the attempt did not advance the schedule - LastScanTime was deliberately left
-// unchanged - and the caller should retry on that cadence instead of waiting for the next cron
-// fire, possibly a full day away:
-//   - rolloutRequeue for a reason expected to be transient (a flaky read, a scan error), and for
-//     RunningImagesUnavailable past readyGracePeriod, which no longer looks transient and falls
-//     through to the durable path below instead.
-//   - steadyRequeue for NotPrime, since advancing the schedule would strand the component once the
-//     cluster does become prime, but retrying every rolloutRequeue would busy-loop a cluster that
-//     is never going to be prime.
+// ComponentCveReport, creating it if this is the component's first scan. LastAttemptTime is
+// stamped on every call, success or failure, so nextDueComponent can give every due component a
+// fair turn instead of always picking the same one. LastScanTime, by contrast, only ever advances
+// when a scan actually ran (the final success path below) - never on NotPrime, a read failure, or
+// a scan failure - so a report's Findings/image identity can never look more freshly observed than
+// they really are.
 //
-// A returned duration of zero means the schedule was satisfied one way or another (scanned,
-// unsupported, no running pods, or RunningImagesUnavailable past its grace period) and the caller
-// should move on to the next due component.
+// A positive returned duration means the attempt did not advance the schedule and the caller
+// should retry on that cadence instead of waiting for the next cron fire, possibly a full day
+// away: rolloutRequeue for a reason expected to be transient (a flaky read, a scan error),
+// steadyRequeue for NotPrime (retrying every rolloutRequeue would busy-loop a cluster that is never
+// going to be prime). A returned duration of zero means the schedule was satisfied one way or
+// another (scanned, unsupported, or no running pods) and the caller should move on to the next due
+// component.
 func (r *CveScanReconciler) scanComponent(ctx context.Context, name string) (time.Duration, error) {
 	var report v1alpha1.ComponentCveReport
 	if getErr := r.Get(ctx, client.ObjectKey{Name: name}, &report); getErr != nil {
@@ -238,6 +255,7 @@ func (r *CveScanReconciler) scanComponent(ctx context.Context, name string) (tim
 	}
 
 	report.Status.Component = name
+	report.Status.LastAttemptTime = metav1.NewTime(r.now())
 
 	component, resolveErr := components.Resolve(name)
 	if resolveErr != nil {
@@ -248,14 +266,16 @@ func (r *CveScanReconciler) scanComponent(ctx context.Context, name string) (tim
 
 	enabled, err := r.Ops.PrimeEnabled(component.HelmChartConfigName)
 	if err != nil {
+		if statusErr := r.Status().Update(ctx, &report); statusErr != nil {
+			return 0, statusErr
+		}
 		return 0, fmt.Errorf("failed to query HelmChart for prime check: %w", err)
 	}
 	if !enabled {
-		report.Status.ScannedImage = ""
-		report.Status.ScannedTag = ""
-		report.Status.Findings = nil
-		report.Status.CriticalCount = 0
-		report.Status.HighCount = 0
+		// Deliberately does not clear ScannedImage/Findings/counts: no scan happened, so the last
+		// real observation should stay visible, just marked as not refreshed via the Ready
+		// condition - clearing it would make "no data" indistinguishable from "scanned, no CVEs
+		// found", hiding a real previous finding behind an unrelated prime-gating status.
 		setReady(&report, metav1.ConditionFalse, "NotPrime", "rke2-patcher can only scan components in prime RKE2 clusters (prime.enabled must be true)")
 		if statusErr := r.Status().Update(ctx, &report); statusErr != nil {
 			return 0, statusErr
@@ -265,28 +285,17 @@ func (r *CveScanReconciler) scanComponent(ctx context.Context, name string) (tim
 
 	images, err := r.Ops.RunningImages(component)
 	if err != nil {
-		// A workload that is simply not installed in this cluster (an optional default component)
-		// returns the same kind of error as a flaky API read, and kube.ListRunningImages does not
-		// distinguish the two. Give it readyGracePeriod of rolloutRequeue retries, the same grace
-		// ImagePatch gives this exact read, before concluding it is durably absent and falling back
-		// to the normal schedule cadence instead of busy-looping on it forever.
-		withinGrace := true
-		if previousReady := meta.FindStatusCondition(report.Status.Conditions, v1alpha1.ConditionReady); previousReady != nil &&
-			previousReady.Status == metav1.ConditionFalse && previousReady.Reason == "RunningImagesUnavailable" {
-			withinGrace = time.Since(previousReady.LastTransitionTime.Time) < readyGracePeriod
-		}
-
+		// Left just as failing-but-not-advancing, same as a scan failure below: a workload that is
+		// simply not installed in this cluster looks identical to a flaky API read, and
+		// kube.ListRunningImages does not distinguish the two. Advancing LastScanTime here would
+		// make stale Findings look freshly observed; nextDueComponent's fair, least-recently-
+		// attempted selection (not a grace period) is what stops this from starving other due
+		// components.
 		setReady(&report, metav1.ConditionFalse, "RunningImagesUnavailable", err.Error())
-		if !withinGrace {
-			report.Status.LastScanTime = metav1.NewTime(r.now())
-		}
 		if statusErr := r.Status().Update(ctx, &report); statusErr != nil {
 			return 0, statusErr
 		}
-		if withinGrace {
-			return rolloutRequeue, nil
-		}
-		return 0, nil
+		return rolloutRequeue, nil
 	}
 	if len(images) == 0 {
 		report.Status.LastScanTime = metav1.NewTime(r.now())

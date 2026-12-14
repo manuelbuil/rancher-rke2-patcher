@@ -23,6 +23,13 @@ type ComponentCveReportStatus struct {
 	ScannedTag string `json:"scannedTag,omitempty"`
 	// +optional
 	LastScanTime metav1.Time `json:"lastScanTime,omitempty"`
+	// LastAttemptTime is when the controller last tried to process this component, whether or not
+	// that attempt produced a scan. It is distinct from LastScanTime (which only advances on an
+	// actual successful scan, so stale Findings never look freshly observed) and drives fair
+	// selection among several due components: the least-recently-attempted one goes next, so one
+	// persistently failing component cannot starve the others.
+	// +optional
+	LastAttemptTime metav1.Time `json:"lastAttemptTime,omitempty"`
 	// +optional
 	Findings []Finding `json:"findings,omitempty"`
 	// +optional
