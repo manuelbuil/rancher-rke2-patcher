@@ -33,6 +33,7 @@ type CveScanPolicySpec struct {
 // object named CveScanPolicyName and ignores any other.
 // +kubebuilder:object:root=true
 // +kubebuilder:resource:scope=Cluster,shortName=csp
+// +kubebuilder:metadata:annotations="patcher.rke2.cattle.io/bundle-version=1"
 // +kubebuilder:printcolumn:name="Schedule",type=string,JSONPath=`.spec.schedule`
 // +kubebuilder:printcolumn:name="Suspend",type=boolean,JSONPath=`.spec.suspend`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`

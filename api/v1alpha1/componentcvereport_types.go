@@ -49,6 +49,7 @@ type ComponentCveReportStatus struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster,shortName=ccr
+// +kubebuilder:metadata:annotations="patcher.rke2.cattle.io/bundle-version=1"
 // +kubebuilder:printcolumn:name="Tag",type=string,JSONPath=`.status.scannedTag`
 // +kubebuilder:printcolumn:name="Critical",type=integer,JSONPath=`.status.criticalCount`
 // +kubebuilder:printcolumn:name="High",type=integer,JSONPath=`.status.highCount`
