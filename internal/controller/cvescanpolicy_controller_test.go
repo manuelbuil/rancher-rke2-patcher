@@ -206,6 +206,32 @@ func TestNotPrimeDoesNotAdvanceScheduleAndUsesSteadyRequeue(t *testing.T) {
 	}
 }
 
+// A component whose chart simply isn't installed on this topology (e.g. Canal on a standalone-Calico
+// cluster) is not a Prime problem and must not be reported as NotPrime.
+func TestChartNotFoundIsReportedDistinctFromNotPrime(t *testing.T) {
+	scanner := &fakeScanner{primeErr: kube.ErrHelmChartNotFound}
+	policy := newPolicy()
+	r, c := newReconciler(t, scanner, policy)
+	r.Clock = func() time.Time { return policy.CreationTimestamp.Time.Add(25 * time.Hour) }
+
+	result := runReconcile(t, r)
+	if result.RequeueAfter != steadyRequeue {
+		t.Fatalf("expected a %s requeue, got %s", steadyRequeue, result.RequeueAfter)
+	}
+
+	var report v1alpha1.ComponentCveReport
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "rke2-traefik"}, &report); err != nil {
+		t.Fatalf("expected a ComponentCveReport to be written: %v", err)
+	}
+	if !report.Status.LastScanTime.IsZero() {
+		t.Fatalf("expected LastScanTime to stay unset, got %v", report.Status.LastScanTime)
+	}
+	ready := meta.FindStatusCondition(report.Status.Conditions, v1alpha1.ConditionReady)
+	if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != "ComponentChartNotFound" {
+		t.Fatalf("expected Ready=False/ComponentChartNotFound, got %+v", ready)
+	}
+}
+
 // Going NotPrime after a previous successful scan must not wipe that scan's results: no new scan
 // happened, so the last real observation should stay visible (just marked Ready=False/NotPrime),
 // rather than being cleared to "0 findings" - which would look like a clean scan, not missing data.

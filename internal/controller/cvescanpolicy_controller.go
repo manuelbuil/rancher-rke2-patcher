@@ -8,6 +8,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -38,7 +39,7 @@ type CveScanOperations struct {
 func DefaultCveScanOperations() CveScanOperations {
 	return CveScanOperations{
 		PrimeEnabled: func(chartName string) (bool, error) {
-			return kube.IsPrimeEnabled(chartName, helmChartConfigNamespace)
+			return kube.ChartPrimeEnabled(chartName, helmChartConfigNamespace)
 		},
 		RunningImages: func(component components.Component) ([]kube.PodImageSummary, error) {
 			return kube.ListRunningImages(component.Workload, component.Repository)
@@ -265,6 +266,16 @@ func (r *CveScanReconciler) scanComponent(ctx context.Context, name string) (tim
 	}
 
 	enabled, err := r.Ops.PrimeEnabled(component.HelmChartConfigName)
+	if errors.Is(err, kube.ErrHelmChartNotFound) {
+		// Not a Prime problem: the component's chart simply isn't installed on this cluster's
+		// topology (e.g. a Canal component on a standalone-Calico cluster). Like NotPrime it is
+		// durable, so retry on the steady cadence and keep any previous scan result.
+		setReady(&report, metav1.ConditionFalse, "ComponentChartNotFound", fmt.Sprintf("chart %q not found: %s is not installed on this cluster", component.HelmChartConfigName, name))
+		if statusErr := r.Status().Update(ctx, &report); statusErr != nil {
+			return 0, statusErr
+		}
+		return steadyRequeue, nil
+	}
 	if err != nil {
 		if statusErr := r.Status().Update(ctx, &report); statusErr != nil {
 			return 0, statusErr
