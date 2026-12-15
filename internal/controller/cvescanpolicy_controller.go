@@ -113,25 +113,19 @@ func (r *CveScanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{RequeueAfter: requeue}, nil
 	}
 
-	retryAfter, err := r.scanComponent(ctx, dueComponent)
-	if err != nil {
+	if err := r.scanComponent(ctx, dueComponent); err != nil {
 		return ctrl.Result{}, err
 	}
-	if retryAfter > 0 {
-		// A transient failure (a flaky read, a scan that errored) or a durable-but-not-yet-due
-		// state (not prime) must not consume this component's scheduled slot - LastScanTime was
-		// deliberately left untouched, so it stays due and gets retried on retryAfter's own
-		// cadence, rather than silently waiting for the next cron fire (which could be a full day
-		// away). The cadence itself varies: rolloutRequeue for a flaky read/scan, steadyRequeue for
-		// a cluster that just isn't prime yet, so a never-prime cluster doesn't busy-loop forever.
-		return ctrl.Result{RequeueAfter: retryAfter}, nil
-	}
 
-	// Pick up the next due component (if any) right away: cve.ListCVEsForImage/
-	// kube.ScanImagesWithTrivyJob are synchronous and can block for minutes, so bounding each
-	// Reconcile call to one scan keeps that blocking time independent of fleet size. A small
-	// positive RequeueAfter (rather than Requeue: true) avoids controller-runtime's rate-limited
-	// requeue path, so processing several due components in a row doesn't accrue backoff.
+	// Move on to the next eligible component right away, whatever this attempt's outcome: a
+	// component that did not scan (absent, not prime, a failed scan) is not retried by sleeping
+	// here - that would stall every other due component behind it, since this is a singleton
+	// policy with a single worker - but by retryBackoff keeping it out of nextDueComponent until
+	// its own backoff expires. cve.ListCVEsForImage/kube.ScanImagesWithTrivyJob are synchronous and
+	// can block for minutes, so bounding each Reconcile call to one scan keeps that blocking time
+	// independent of fleet size. A small positive RequeueAfter (rather than Requeue: true) avoids
+	// controller-runtime's rate-limited requeue path, so processing several due components in a row
+	// doesn't accrue backoff.
 	return ctrl.Result{RequeueAfter: time.Second}, nil
 }
 
@@ -191,6 +185,10 @@ func (r *CveScanReconciler) pruneOrphanReports(ctx context.Context, wanted []str
 // forever: always picking the first due component by name would let it monopolize every Reconcile
 // tick and starve every other due component. LastAttemptTime (updated on every scanComponent call,
 // success or failure) gives each due component a fair turn instead.
+//
+// A due component whose last attempt did not scan is skipped until its retryBackoff expires, and
+// that expiry counts as its next wake-up time: it neither blocks the other due components (nothing
+// sleeps on its behalf) nor gets retried in a tight loop.
 func (r *CveScanReconciler) nextDueComponent(ctx context.Context, wanted []string, schedule cron.Schedule, policy *v1alpha1.CveScanPolicy, now time.Time) (string, time.Time, error) {
 	var earliestNext time.Time
 	var chosen string
@@ -200,10 +198,14 @@ func (r *CveScanReconciler) nextDueComponent(ctx context.Context, wanted []strin
 		err := r.Get(ctx, client.ObjectKey{Name: name}, &report)
 		reference := policy.CreationTimestamp.Time
 		var lastAttempt time.Time
+		var retryAt time.Time
 		switch {
 		case err == nil:
 			reference = report.Status.LastScanTime.Time
 			lastAttempt = report.Status.LastAttemptTime.Time
+			if backoff := retryBackoff(&report); backoff > 0 {
+				retryAt = lastAttempt.Add(backoff)
+			}
 		case k8serrors.IsNotFound(err):
 			// never scanned or attempted: reference/lastAttempt stay zero
 		default:
@@ -211,6 +213,12 @@ func (r *CveScanReconciler) nextDueComponent(ctx context.Context, wanted []strin
 		}
 
 		next := schedule.Next(reference)
+		if !now.Before(next) && now.Before(retryAt) {
+			if earliestNext.IsZero() || retryAt.Before(earliestNext) {
+				earliestNext = retryAt
+			}
+			continue
+		}
 		if !now.Before(next) {
 			if chosen == "" || lastAttempt.Before(chosenLastAttempt) {
 				chosen = name
@@ -236,22 +244,18 @@ func (r *CveScanReconciler) nextDueComponent(ctx context.Context, wanted []strin
 // a scan failure - so a report's Findings/image identity can never look more freshly observed than
 // they really are.
 //
-// A positive returned duration means the attempt did not advance the schedule and the caller
-// should retry on that cadence instead of waiting for the next cron fire, possibly a full day
-// away: rolloutRequeue for a reason expected to be transient (a flaky read, a scan error, a rollout
-// still splitting pods across two distinct images), steadyRequeue for NotPrime, ComponentChartNotFound and NoRunningPods (retrying every
-// rolloutRequeue would busy-loop a cluster that is never going to change). A returned duration of
-// zero means the schedule was satisfied one way or another (scanned, unsupported, or no running
-// pods) and the caller should move on to the next due component.
-func (r *CveScanReconciler) scanComponent(ctx context.Context, name string) (time.Duration, error) {
+// An attempt that did not scan (absent, not prime, a failed scan) leaves LastScanTime alone, so
+// the component stays due, and records why in its Ready condition; retryBackoff turns that reason
+// into how long nextDueComponent leaves it alone before the next attempt.
+func (r *CveScanReconciler) scanComponent(ctx context.Context, name string) error {
 	var report v1alpha1.ComponentCveReport
 	if getErr := r.Get(ctx, client.ObjectKey{Name: name}, &report); getErr != nil {
 		if !k8serrors.IsNotFound(getErr) {
-			return 0, fmt.Errorf("failed to get ComponentCveReport %q: %w", name, getErr)
+			return fmt.Errorf("failed to get ComponentCveReport %q: %w", name, getErr)
 		}
 		report = v1alpha1.ComponentCveReport{ObjectMeta: metav1.ObjectMeta{Name: name}}
 		if createErr := r.Create(ctx, &report); createErr != nil {
-			return 0, fmt.Errorf("failed to create ComponentCveReport %q: %w", name, createErr)
+			return fmt.Errorf("failed to create ComponentCveReport %q: %w", name, createErr)
 		}
 	}
 
@@ -262,7 +266,7 @@ func (r *CveScanReconciler) scanComponent(ctx context.Context, name string) (tim
 	if resolveErr != nil {
 		report.Status.LastScanTime = metav1.NewTime(r.now())
 		setReady(&report, metav1.ConditionFalse, "UnsupportedComponent", resolveErr.Error())
-		return 0, r.Status().Update(ctx, &report)
+		return r.Status().Update(ctx, &report)
 	}
 
 	enabled, err := r.Ops.PrimeEnabled(component.HelmChartConfigName)
@@ -272,15 +276,15 @@ func (r *CveScanReconciler) scanComponent(ctx context.Context, name string) (tim
 		// durable, so retry on the steady cadence and keep any previous scan result.
 		setReady(&report, metav1.ConditionFalse, "ComponentChartNotFound", fmt.Sprintf("chart %q not found: %s is not installed on this cluster", component.HelmChartConfigName, name))
 		if statusErr := r.Status().Update(ctx, &report); statusErr != nil {
-			return 0, statusErr
+			return statusErr
 		}
-		return steadyRequeue, nil
+		return nil
 	}
 	if err != nil {
 		if statusErr := r.Status().Update(ctx, &report); statusErr != nil {
-			return 0, statusErr
+			return statusErr
 		}
-		return 0, fmt.Errorf("failed to query HelmChart for prime check: %w", err)
+		return fmt.Errorf("failed to query HelmChart for prime check: %w", err)
 	}
 	if !enabled {
 		// Deliberately does not clear ScannedImage/Findings/counts: no scan happened, so the last
@@ -289,9 +293,9 @@ func (r *CveScanReconciler) scanComponent(ctx context.Context, name string) (tim
 		// found", hiding a real previous finding behind an unrelated prime-gating status.
 		setReady(&report, metav1.ConditionFalse, "NotPrime", "rke2-patcher can only scan components in prime RKE2 clusters (prime.enabled must be true)")
 		if statusErr := r.Status().Update(ctx, &report); statusErr != nil {
-			return 0, statusErr
+			return statusErr
 		}
-		return steadyRequeue, nil
+		return nil
 	}
 
 	images, err := r.Ops.RunningImages(component)
@@ -307,9 +311,9 @@ func (r *CveScanReconciler) scanComponent(ctx context.Context, name string) (tim
 		// every rolloutRequeue forever.
 		setReady(&report, metav1.ConditionFalse, "NoRunningPods", err.Error())
 		if statusErr := r.Status().Update(ctx, &report); statusErr != nil {
-			return 0, statusErr
+			return statusErr
 		}
-		return steadyRequeue, nil
+		return nil
 	}
 	if err != nil {
 		// Any other read failure is treated as transient: failing-but-not-advancing, retried on
@@ -317,9 +321,9 @@ func (r *CveScanReconciler) scanComponent(ctx context.Context, name string) (tim
 		// period) is what stops it from starving other due components.
 		setReady(&report, metav1.ConditionFalse, "RunningImagesUnavailable", err.Error())
 		if statusErr := r.Status().Update(ctx, &report); statusErr != nil {
-			return 0, statusErr
+			return statusErr
 		}
-		return rolloutRequeue, nil
+		return nil
 	}
 	if len(images) > 1 {
 		// kube.ListRunningImages already dedupes by distinct image, so more than one entry here
@@ -330,9 +334,9 @@ func (r *CveScanReconciler) scanComponent(ctx context.Context, name string) (tim
 		// rollout converges to a single image, rather than guessing.
 		setReady(&report, metav1.ConditionFalse, "RolloutInProgress", fmt.Sprintf("%d distinct images currently running for %s, waiting for the rollout to converge before scanning", len(images), name))
 		if statusErr := r.Status().Update(ctx, &report); statusErr != nil {
-			return 0, statusErr
+			return statusErr
 		}
-		return rolloutRequeue, nil
+		return nil
 	}
 
 	// Scan the exact reference the pod runs, digest or tag - kube.SplitImage deliberately returns
@@ -345,9 +349,9 @@ func (r *CveScanReconciler) scanComponent(ctx context.Context, name string) (tim
 	if err != nil {
 		setReady(&report, metav1.ConditionFalse, "ScanFailed", err.Error())
 		if statusErr := r.Status().Update(ctx, &report); statusErr != nil {
-			return 0, statusErr
+			return statusErr
 		}
-		return rolloutRequeue, nil
+		return nil
 	}
 
 	// Only overwrite the report's image identity once a scan actually succeeds: updating
@@ -375,7 +379,25 @@ func (r *CveScanReconciler) scanComponent(ctx context.Context, name string) (tim
 	report.Status.LastScanTime = metav1.NewTime(r.now())
 	setReady(&report, metav1.ConditionTrue, "Scanned", fmt.Sprintf("scanned %s", image))
 
-	return 0, r.Status().Update(ctx, &report)
+	return r.Status().Update(ctx, &report)
+}
+
+// retryBackoff is how long after its last attempt a component is left alone, derived from the Ready
+// reason that attempt recorded: steadyRequeue for a durable state (not prime, chart or workload
+// absent on this topology), rolloutRequeue for a transient one (a flaky read, a failed scan, a
+// rollout still splitting pods across two images), none after a scan or an unsupported component.
+func retryBackoff(report *v1alpha1.ComponentCveReport) time.Duration {
+	ready := meta.FindStatusCondition(report.Status.Conditions, v1alpha1.ConditionReady)
+	if ready == nil || ready.Status == metav1.ConditionTrue {
+		return 0
+	}
+	switch ready.Reason {
+	case "NotPrime", "ComponentChartNotFound", "NoRunningPods":
+		return steadyRequeue
+	case "RunningImagesUnavailable", "ScanFailed", "RolloutInProgress":
+		return rolloutRequeue
+	}
+	return 0
 }
 
 func setReady(report *v1alpha1.ComponentCveReport, status metav1.ConditionStatus, reason string, message string) {

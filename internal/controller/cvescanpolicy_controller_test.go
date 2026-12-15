@@ -94,6 +94,17 @@ func runReconcile(t *testing.T, r *CveScanReconciler) ctrl.Result {
 	return result
 }
 
+// runAttemptThenIdle runs the Reconcile that attempts a component (which always moves on after
+// 1s, never sleeping a backoff on behalf of one component) and returns the next Reconcile's
+// result, where nothing is eligible and the backoff shows up as the wait.
+func runAttemptThenIdle(t *testing.T, r *CveScanReconciler) ctrl.Result {
+	t.Helper()
+	if attempt := runReconcile(t, r); attempt.RequeueAfter != time.Second {
+		t.Fatalf("expected the attempt to move on after 1s, got %s", attempt.RequeueAfter)
+	}
+	return runReconcile(t, r)
+}
+
 func newPolicy(opts ...func(*v1alpha1.CveScanPolicy)) *v1alpha1.CveScanPolicy {
 	policy := &v1alpha1.CveScanPolicy{
 		ObjectMeta: metav1.ObjectMeta{
@@ -192,7 +203,7 @@ func TestNotPrimeDoesNotAdvanceScheduleAndUsesSteadyRequeue(t *testing.T) {
 	r, c := newReconciler(t, scanner, policy)
 	r.Clock = func() time.Time { return policy.CreationTimestamp.Time.Add(25 * time.Hour) }
 
-	result := runReconcile(t, r)
+	result := runAttemptThenIdle(t, r)
 
 	if result.RequeueAfter != steadyRequeue {
 		t.Fatalf("expected a %s requeue for a not-prime cluster, got %s", steadyRequeue, result.RequeueAfter)
@@ -221,7 +232,7 @@ func TestAbsentWorkloadUsesSteadyRequeueAndDoesNotAdvanceLastScanTime(t *testing
 			r, c := newReconciler(t, scanner, policy)
 			r.Clock = func() time.Time { return policy.CreationTimestamp.Time.Add(25 * time.Hour) }
 
-			result := runReconcile(t, r)
+			result := runAttemptThenIdle(t, r)
 			if result.RequeueAfter != steadyRequeue {
 				t.Fatalf("expected a %s requeue, got %s", steadyRequeue, result.RequeueAfter)
 			}
@@ -249,7 +260,7 @@ func TestChartNotFoundIsReportedDistinctFromNotPrime(t *testing.T) {
 	r, c := newReconciler(t, scanner, policy)
 	r.Clock = func() time.Time { return policy.CreationTimestamp.Time.Add(25 * time.Hour) }
 
-	result := runReconcile(t, r)
+	result := runAttemptThenIdle(t, r)
 	if result.RequeueAfter != steadyRequeue {
 		t.Fatalf("expected a %s requeue, got %s", steadyRequeue, result.RequeueAfter)
 	}
@@ -321,15 +332,14 @@ func TestRunningImagesUnavailableNeverAdvancesLastScanTime(t *testing.T) {
 	r, c := newReconciler(t, scanner, policy)
 	tick := 0
 	r.Clock = func() time.Time {
-		return policy.CreationTimestamp.Time.Add(25*time.Hour + time.Duration(tick)*time.Second)
+		return policy.CreationTimestamp.Time.Add(25*time.Hour + time.Duration(tick)*(rolloutRequeue+time.Second))
 	}
 
 	var lastAttempt metav1.Time
 	for i := 0; i < 5; i++ {
 		tick = i
-		result := runReconcile(t, r)
-		if result.RequeueAfter != rolloutRequeue {
-			t.Fatalf("attempt %d: expected a %s retry, got %s", i, rolloutRequeue, result.RequeueAfter)
+		if result := runReconcile(t, r); result.RequeueAfter != time.Second {
+			t.Fatalf("attempt %d: expected to move on after 1s, got %s", i, result.RequeueAfter)
 		}
 
 		var report v1alpha1.ComponentCveReport
@@ -356,7 +366,7 @@ func TestMultipleRunningImagesDoesNotScanAndRetries(t *testing.T) {
 	r, c := newReconciler(t, scanner, policy)
 	r.Clock = func() time.Time { return policy.CreationTimestamp.Time.Add(25 * time.Hour) }
 
-	result := runReconcile(t, r)
+	result := runAttemptThenIdle(t, r)
 	if result.RequeueAfter != rolloutRequeue {
 		t.Fatalf("expected a %s retry, got %s", rolloutRequeue, result.RequeueAfter)
 	}
@@ -425,6 +435,71 @@ func TestPersistentFailureDoesNotStarveOtherDueComponents(t *testing.T) {
 		}
 	}
 	t.Fatalf("expected %q to be scanned within a few reconciles despite %q persistently failing", healthyComponent, failingComponent)
+}
+
+// One absent component must not stall the scan loop: the policy is a singleton with a single
+// worker, so sleeping the absent component's backoff inside Reconcile would delay every other due
+// component by that long. The next Reconcile must scan the healthy one immediately, and the absent
+// one must not be attempted again before its own backoff expires (no hot loop).
+func TestAbsentComponentDoesNotStallOtherComponents(t *testing.T) {
+	const absentComponent = "rke2-coredns" // sorts first, so it is attempted first
+	const healthyComponent = "rke2-traefik"
+
+	absentAttempts := 0
+	ops := CveScanOperations{
+		PrimeEnabled: func(string) (bool, error) { return true, nil },
+		RunningImages: func(component components.Component) ([]kube.PodImageSummary, error) {
+			if component.Name == absentComponent {
+				absentAttempts++
+				return nil, fmt.Errorf("%w for repository %q", kube.ErrNoRunningImage, component.Repository)
+			}
+			return []kube.PodImageSummary{{Image: scannedImage + ":" + scannedTag, Count: 1}}, nil
+		},
+		ScanImage: func(string) (cve.ResultCVEs, error) { return cve.ResultCVEs{}, nil },
+	}
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(newTestScheme(t)).
+		WithStatusSubresource(&v1alpha1.ComponentCveReport{}).
+		Build()
+	policy := newPolicy(func(p *v1alpha1.CveScanPolicy) {
+		p.Spec.Components = []string{healthyComponent, absentComponent}
+	})
+	if err := fakeClient.Create(context.Background(), policy); err != nil {
+		t.Fatalf("failed to create policy: %v", err)
+	}
+	r := &CveScanReconciler{Client: fakeClient, Ops: ops}
+	r.Clock = func() time.Time { return policy.CreationTimestamp.Time.Add(25 * time.Hour) }
+
+	// 1st Reconcile attempts the absent component and moves on after 1s, not after its backoff
+	if result := runReconcile(t, r); result.RequeueAfter != time.Second {
+		t.Fatalf("expected to move on after 1s, got %s", result.RequeueAfter)
+	}
+	// 2nd Reconcile scans the healthy component straight away
+	if result := runReconcile(t, r); result.RequeueAfter != time.Second {
+		t.Fatalf("expected to move on after 1s, got %s", result.RequeueAfter)
+	}
+	var healthy v1alpha1.ComponentCveReport
+	if err := fakeClient.Get(context.Background(), client.ObjectKey{Name: healthyComponent}, &healthy); err != nil || healthy.Status.LastScanTime.IsZero() {
+		t.Fatalf("expected %q to be scanned right after the absent component, got err=%v report=%+v", healthyComponent, err, healthy.Status)
+	}
+
+	// Nothing is eligible now: the wait is the absent component's backoff, and it is not retried
+	// before then however many times Reconcile runs.
+	for i := 0; i < 20; i++ {
+		if result := runReconcile(t, r); result.RequeueAfter != steadyRequeue {
+			t.Fatalf("expected to wait the %s backoff, got %s", steadyRequeue, result.RequeueAfter)
+		}
+	}
+	if absentAttempts != 1 {
+		t.Fatalf("expected the absent component to be attempted once within its backoff, got %d", absentAttempts)
+	}
+
+	// Once the backoff has expired it is attempted again
+	r.Clock = func() time.Time { return policy.CreationTimestamp.Time.Add(25*time.Hour + steadyRequeue + time.Second) }
+	runReconcile(t, r)
+	if absentAttempts != 2 {
+		t.Fatalf("expected the absent component to be retried after its backoff, got %d attempts", absentAttempts)
+	}
 }
 
 // A scan failure must not leave the report's ScannedImage/ScannedTag pointing at the new,
@@ -570,7 +645,7 @@ func TestTransientFailuresDoNotAdvanceSchedule(t *testing.T) {
 			r, c := newReconciler(t, tt.scanner, policy)
 			r.Clock = func() time.Time { return policy.CreationTimestamp.Time.Add(25 * time.Hour) }
 
-			result := runReconcile(t, r)
+			result := runAttemptThenIdle(t, r)
 
 			if result.RequeueAfter != rolloutRequeue {
 				t.Fatalf("expected a %s retry after a transient failure, got requeue after %s", rolloutRequeue, result.RequeueAfter)
