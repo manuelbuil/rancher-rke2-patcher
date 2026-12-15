@@ -239,8 +239,8 @@ func (r *CveScanReconciler) nextDueComponent(ctx context.Context, wanted []strin
 // A positive returned duration means the attempt did not advance the schedule and the caller
 // should retry on that cadence instead of waiting for the next cron fire, possibly a full day
 // away: rolloutRequeue for a reason expected to be transient (a flaky read, a scan error, a rollout
-// still splitting pods across two distinct images), steadyRequeue for NotPrime (retrying every
-// rolloutRequeue would busy-loop a cluster that is never going to be prime). A returned duration of
+// still splitting pods across two distinct images), steadyRequeue for NotPrime, ComponentChartNotFound and NoRunningPods (retrying every
+// rolloutRequeue would busy-loop a cluster that is never going to change). A returned duration of
 // zero means the schedule was satisfied one way or another (scanned, unsupported, or no running
 // pods) and the caller should move on to the next due component.
 func (r *CveScanReconciler) scanComponent(ctx context.Context, name string) (time.Duration, error) {
@@ -295,23 +295,31 @@ func (r *CveScanReconciler) scanComponent(ctx context.Context, name string) (tim
 	}
 
 	images, err := r.Ops.RunningImages(component)
+	if err == nil && len(images) == 0 {
+		err = kube.ErrNoRunningImage
+	}
+	if errors.Is(err, kube.ErrNoRunningImage) {
+		// The workload is absent or has no running pod: a durable state for any component not
+		// installed on this topology (the default policy scans every supported component, and no
+		// cluster has them all), not a flaky read. LastScanTime is left alone - nothing was
+		// scanned, so stale Findings must not look freshly observed - and it retries on the steady
+		// cadence so it is picked up if the component is installed later, without polling the API
+		// every rolloutRequeue forever.
+		setReady(&report, metav1.ConditionFalse, "NoRunningPods", err.Error())
+		if statusErr := r.Status().Update(ctx, &report); statusErr != nil {
+			return 0, statusErr
+		}
+		return steadyRequeue, nil
+	}
 	if err != nil {
-		// Left just as failing-but-not-advancing, same as a scan failure below: a workload that is
-		// simply not installed in this cluster looks identical to a flaky API read, and
-		// kube.ListRunningImages does not distinguish the two. Advancing LastScanTime here would
-		// make stale Findings look freshly observed; nextDueComponent's fair, least-recently-
-		// attempted selection (not a grace period) is what stops this from starving other due
-		// components.
+		// Any other read failure is treated as transient: failing-but-not-advancing, retried on
+		// rolloutRequeue. nextDueComponent's fair, least-recently-attempted selection (not a grace
+		// period) is what stops it from starving other due components.
 		setReady(&report, metav1.ConditionFalse, "RunningImagesUnavailable", err.Error())
 		if statusErr := r.Status().Update(ctx, &report); statusErr != nil {
 			return 0, statusErr
 		}
 		return rolloutRequeue, nil
-	}
-	if len(images) == 0 {
-		report.Status.LastScanTime = metav1.NewTime(r.now())
-		setReady(&report, metav1.ConditionFalse, "NoRunningPods", fmt.Sprintf("no running pods found for %s", name))
-		return 0, r.Status().Update(ctx, &report)
 	}
 	if len(images) > 1 {
 		// kube.ListRunningImages already dedupes by distinct image, so more than one entry here

@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -206,6 +207,40 @@ func TestNotPrimeDoesNotAdvanceScheduleAndUsesSteadyRequeue(t *testing.T) {
 	}
 }
 
+// A component whose workload is absent (e.g. ingress-nginx on a traefik cluster) is a durable
+// state, not a flaky read: it must not advance LastScanTime and must not be polled every
+// rolloutRequeue forever.
+func TestAbsentWorkloadUsesSteadyRequeueAndDoesNotAdvanceLastScanTime(t *testing.T) {
+	for name, runningImgErr := range map[string]error{
+		"sentinel":      fmt.Errorf("%w for repository %q", kube.ErrNoRunningImage, scannedImage),
+		"empty summary": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			scanner := &fakeScanner{prime: true, runningImgErr: runningImgErr}
+			policy := newPolicy()
+			r, c := newReconciler(t, scanner, policy)
+			r.Clock = func() time.Time { return policy.CreationTimestamp.Time.Add(25 * time.Hour) }
+
+			result := runReconcile(t, r)
+			if result.RequeueAfter != steadyRequeue {
+				t.Fatalf("expected a %s requeue, got %s", steadyRequeue, result.RequeueAfter)
+			}
+
+			var report v1alpha1.ComponentCveReport
+			if err := c.Get(context.Background(), client.ObjectKey{Name: "rke2-traefik"}, &report); err != nil {
+				t.Fatalf("expected a ComponentCveReport to be written: %v", err)
+			}
+			if !report.Status.LastScanTime.IsZero() {
+				t.Fatalf("expected LastScanTime to stay unset, got %v", report.Status.LastScanTime)
+			}
+			ready := meta.FindStatusCondition(report.Status.Conditions, v1alpha1.ConditionReady)
+			if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != "NoRunningPods" {
+				t.Fatalf("expected Ready=False/NoRunningPods, got %+v", ready)
+			}
+		})
+	}
+}
+
 // A component whose chart simply isn't installed on this topology (e.g. Canal on a standalone-Calico
 // cluster) is not a Prime problem and must not be reported as NotPrime.
 func TestChartNotFoundIsReportedDistinctFromNotPrime(t *testing.T) {
@@ -285,7 +320,9 @@ func TestRunningImagesUnavailableNeverAdvancesLastScanTime(t *testing.T) {
 	policy := newPolicy()
 	r, c := newReconciler(t, scanner, policy)
 	tick := 0
-	r.Clock = func() time.Time { return policy.CreationTimestamp.Time.Add(25*time.Hour + time.Duration(tick)*time.Second) }
+	r.Clock = func() time.Time {
+		return policy.CreationTimestamp.Time.Add(25*time.Hour + time.Duration(tick)*time.Second)
+	}
 
 	var lastAttempt metav1.Time
 	for i := 0; i < 5; i++ {

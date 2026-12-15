@@ -11,9 +11,13 @@ import (
 // ApplyCveScanPolicy creates or updates the singleton CveScanPolicy to scan exactly the given
 // components on schedule.
 func (config *TestConfig) ApplyCveScanPolicy(components []string, schedule string) error {
-	var b strings.Builder
-	for _, component := range components {
-		b.WriteString(fmt.Sprintf("\n  - %s", component))
+	b := " []"
+	if len(components) > 0 {
+		var sb strings.Builder
+		for _, component := range components {
+			sb.WriteString(fmt.Sprintf("\n  - %s", component))
+		}
+		b = sb.String()
 	}
 
 	manifest := fmt.Sprintf(`---
@@ -24,7 +28,7 @@ metadata:
 spec:
   components:%s
   schedule: %q
-`, v1alpha1.CveScanPolicyName, b.String(), schedule)
+`, v1alpha1.CveScanPolicyName, b, schedule)
 	return config.ApplyManifest(manifest)
 }
 
